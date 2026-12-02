@@ -16,6 +16,7 @@
 #define SUP_FAILSAFE_HOLD_MS        8000   // hold button this long to force power off
 #define SUP_SHUTDOWN_DOUBLE_EDGE_MS  150   // two ready edges this close = "cut power"
 #define SUP_BOOT_GRACE_MS          10000   // no sleep this soon after reset (debug window)
+#define SUP_BRIDGE_DETECT_TICKS        5   // same RT_EN reading this many loops = decided
 
 typedef enum {
     SUP_OFF,             // rails down, watching for the power-on gesture
@@ -54,14 +55,23 @@ typedef struct {
     uint8_t  vbat_ack_sent;
     uint8_t  ready_edge_pending;      // one ready edge seen while ON, waiting for a second
     uint32_t ready_edge_at;
+
+    // Standby gate (see supervisor_should_enter_standby).
+    uint8_t  rail_bridged;            // RT_EN solder bridge: 3V3 can't be turned off
+    uint8_t  sleep_disabled;          // button held at power-on: stay flashable
+    uint8_t  enable_read_high_ticks;  // PC4 read high this many loops in a row (rail off)
+    uint8_t  enable_read_low_ticks;   // ... read low
 } supervisor_t;
 
 // start_on: 3V3 is already live (RT_EN bridged on the bench), skip the gesture.
+// It also counts as "bridged" until PC4 reads low while off.
+// The caller sets sup->sleep_disabled if the button was held at power-on.
 static void supervisor_init(supervisor_t *sup, uint8_t start_on)
 {
     uint8_t *bytes = (uint8_t*)sup;
     for (uint8_t i = 0; i < sizeof(*sup); i++) bytes[i] = 0;
 
+    sup->rail_bridged = start_on;
     if (start_on) {
         sup->state = SUP_WAIT_OLED;
         sup->out.rail_3v3_enable = 1;
@@ -199,6 +209,36 @@ static uint8_t supervisor_may_sleep(const supervisor_t *sup, uint32_t now)
     if (sup->gesture_press_count &&
         (now - sup->last_gesture_press_at) <= SUP_GESTURE_MAX_GAP_MS) return 0;
     return 1;
+}
+
+// Call every loop after supervisor_tick. While the rail is off PC4 is a
+// pulled-down input, so reading it high means the RT_EN bridge is fitted.
+// reads_high is ignored while the rail is on (we're driving PC4 then).
+static void supervisor_note_rt_en(supervisor_t *sup, uint8_t reads_high)
+{
+    if (sup->out.rail_3v3_enable) {
+        sup->enable_read_high_ticks = sup->enable_read_low_ticks = 0;
+        return;
+    }
+    if (reads_high) {
+        sup->enable_read_low_ticks = 0;
+        if (sup->enable_read_high_ticks < SUP_BRIDGE_DETECT_TICKS) sup->enable_read_high_ticks++;
+    } else {
+        sup->enable_read_high_ticks = 0;
+        if (sup->enable_read_low_ticks < SUP_BRIDGE_DETECT_TICKS) sup->enable_read_low_ticks++;
+    }
+    if (sup->enable_read_high_ticks >= SUP_BRIDGE_DETECT_TICKS) sup->rail_bridged = 1;
+    if (sup->enable_read_low_ticks  >= SUP_BRIDGE_DETECT_TICKS) sup->rail_bridged = 0;
+}
+
+// The whole standby decision: not bridged (and confirmed by settled PC4
+// reads), button not held at power-on, and supervisor_may_sleep.
+static uint8_t supervisor_should_enter_standby(const supervisor_t *sup, uint32_t now)
+{
+    if (sup->rail_bridged)                                         return 0;
+    if (sup->enable_read_low_ticks < SUP_BRIDGE_DETECT_TICKS)      return 0;
+    if (sup->sleep_disabled)                                       return 0;
+    return supervisor_may_sleep(sup, now);
 }
 
 // The tick clock stops in standby, so drop any stale gesture count.
