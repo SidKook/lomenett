@@ -7,7 +7,7 @@
 //   GP12      wheel push switch (to GND, internal pull-up)
 //   GP13/14   wheel A/B (external pull-ups + RC)
 //   GP11  <-  CH32 PA1: select button level, plus ack pulses
-//   GP18  ->  CH32 PC1: "OLED ready" at boot, double pulse = "cut power"
+//   GP18  ->  CHecho time $(date +%s) > /dev/serial/by-id/usb-Lomenett*32 PC1: "OLED ready" at boot, double pulse = "cut power"
 //   GP16 power mux status (high = USB), GP25 LED, GP26 battery sense (/2)
 // The select button is wired to the CH32, which debounces it and mirrors it here.
 
@@ -1064,7 +1064,7 @@ void pinHandle(String typedPin, uint32_t now) {
       Serial.printf("PIN ok, %d entries, %s\n", vault.count, vaultIsSeBound() ? "SE050-bound" : "LEGACY (not chip-bound)");
       if (!vaultIsSeBound()) {                                   // one-time migration onto the SE050
         String keep = vaultBlob;
-        if (setupPin(typedPin) && vaultIsSeBound()) { vaultCommit(keep); Serial.println("vault migrated: now SE050-bound"); }
+        if (setupPin(typedPin) && vaultIsSeBound()) { vaultCommit(std::move(keep)); Serial.println("vault migrated: now SE050-bound"); }
         else Serial.println("migration skipped: SE050 not answering");
       }
     } else {
@@ -1078,16 +1078,20 @@ void pinHandle(String typedPin, uint32_t now) {
     if (loginPin(typedPin)) ui.pinMode = PIN_NEW; else ui.pinShake = 1;
   } else if (ui.pinMode == PIN_BACKUP) {                         // confirm identity, then export
     if (loginPin(typedPin)) {
-      mscBackupText = makeBackup(typedPin); mscMode = MSC_MODE_BACKUP;
-      uiBackOne(ui); uiGo(ui, UI_EDITMODE);
-      ui.haveBackup = true; prefsSave();
-      Serial.println("backup: export drive up");
+      if (makeBackup(typedPin)) {
+        mscMode = MSC_MODE_BACKUP;
+        uiBackOne(ui); uiGo(ui, UI_EDITMODE);
+        ui.haveBackup = true; prefsSave();
+        Serial.println("backup: export drive up");
+      } else {
+        ui.pinShake = 1; Serial.println("backup: out of RAM");
+      }
     } else {
       ui.pinShake = 1;
     }
   } else if (ui.pinMode == PIN_RESTORE) {                        // decrypt the dropped backup with its PIN
-    if (restoreBackup(mscBackupText, typedPin)) {
-      mscBackupText = ""; vaultLoad(); ui.locked = false; ui.pinMode = PIN_UNLOCK;
+    if (restoreBackup(typedPin)) {
+      vaultLoad(); ui.locked = false; ui.pinMode = PIN_UNLOCK;
       uiHome(ui); uiToast(ui, "RESTORED", now + 1200, UI_HOME);
       Serial.printf("restore ok, %d entries\n", vault.count);
     } else {
@@ -1099,7 +1103,7 @@ void pinHandle(String typedPin, uint32_t now) {
     if (typedPin != String(ui.newPin)) { ui.pinShake = 1; ui.pinMode = PIN_NEW; return; }
     redrawWhileBusy(now);
     String keep = vaultBlob;                                     // re-encrypt under the new key
-    setupPin(typedPin); vaultCommit(keep); failReset();
+    setupPin(typedPin); vaultCommit(std::move(keep)); failReset();
     bool firstBoot = ui.navDepth == 0;
     ui.locked = false; ui.pinMode = PIN_UNLOCK;
     if (firstBoot) { uiHome(ui); uiToast(ui, "PIN SET", now + 900, UI_HOME); }
@@ -1905,8 +1909,8 @@ void handleEditMode(uint32_t now) {
   static bool wasInEditMode = false;
   bool inEditMode = (ui.screen == UI_EDITMODE);
   if (inEditMode && !wasInEditMode) {
-    mscEnter(); ui.editState = EDIT_IDLE;
-    Log.printf("EDIT: drive mounted (mode %d)\n", mscMode);
+    bool mounted = mscEnter(); ui.editState = EDIT_IDLE;
+    Log.printf(mounted ? "EDIT: drive mounted (mode %d)\n" : "EDIT: no RAM for drive (mode %d)\n", mscMode);
   }
   if (!inEditMode && wasInEditMode) {
     if (mscMode == MSC_MODE_RESTORE) {                           // capture the dropped file, then ask its PIN
@@ -1918,7 +1922,7 @@ void handleEditMode(uint32_t now) {
         Serial.println("restore: no BACKUP.LMB found");
       }
     } else if (mscMode == MSC_MODE_BACKUP) {
-      mscLeave(); mscMode = MSC_MODE_EDIT; mscBackupText = "";
+      mscLeave(); mscMode = MSC_MODE_EDIT; mscBackupFree();
       Log.println("backup: drive removed");
     } else {
       if (mscLastWrite) {
@@ -1943,9 +1947,9 @@ void handleEditMode(uint32_t now) {
     int imported;
     saveStageHook = saveStageShow;                               // progress on screen while committing
     bool saved = mscCommitEdit(&imported);
-    if (imported > 0) {                                          // remount: CSV gone, SECRETS.TXT lists the new entries
-      saveStageShow("building drive"); mscBuildImage();
-      saveStageShow("reconnecting USB"); mscEnterBuilt();
+    if (!mscDiskLive) {                                          // the commit dropped the drive: rebuild and remount
+      saveStageShow("building drive");                           // (CSV gone, SECRETS.TXT lists the saved entries)
+      mscRemountIfDropped();
     }
     ui.editState = (imported >= 0 || saved) ? EDIT_SAVED : EDIT_BAD;
     ui.editStateSince = now;

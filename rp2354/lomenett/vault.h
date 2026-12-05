@@ -4,7 +4,7 @@
 #include "secure.h"
 #include <utility>
 
-#define VAULT_MAX      512
+#define VAULT_MAX      1024
 #define VAULT_NAME_LEN 23
 #define VAULT_USER_LEN 31
 #define VAULT_PW_LEN   TOTP_SECRET_LEN      // the secret field also holds 2FA secrets
@@ -15,21 +15,33 @@
 #define KIND_CARD 1
 #define KIND_TOTP 2
 
+// secret and site point into vaultPool (or a static ""), sized to the real
+// text: fixed 104 + 48 byte arrays per entry would not fit 1024 entries
+// alongside the USB drive and an import in the RP2354's RAM.
 struct VaultEntry {
   char    name[VAULT_NAME_LEN + 1];
   char    username[VAULT_USER_LEN + 1];
-  char    secret[VAULT_PW_LEN + 1];         // password, card number, or base32 2FA secret
+  const char *secret;                       // password, card number, or base32 2FA secret
+  const char *site;                         // website host, e.g. accounts.google.com
   uint8_t tabCount;                         // TABs typed between username and password
   uint8_t kind;                             // KIND_PW / KIND_CARD / KIND_TOTP
   char    expiry[6];                        // card expiry, or 2FA digit count
   char    cvv[5];                           // card CVV, or 2FA period (seconds)
   uint8_t pressEnter, favorite, icon;
   uint8_t backupCodeCount;                  // 2FA backup codes (the codes stay in vaultBlob)
-  char    site[VAULT_SITE_LEN + 1];
 };
 struct VaultStore { int count; VaultEntry entries[VAULT_MAX]; };
 static VaultStore vault;
 static String vaultBlob;                    // sorted plaintext lines, as stored in /lock.bin
+static uint32_t vaultBlobHash = 0;          // of vaultBlob as last loaded/saved (it may be freed meanwhile)
+static uint32_t vaultBlobLength = 0;
+static char  *vaultPool = nullptr;          // every entry's secret and site, '\0'-terminated
+static size_t vaultPoolSize = 0;
+
+static void vaultPoolFree() {
+  if (vaultPool) { memset(vaultPool, 0, vaultPoolSize); free(vaultPool); }
+  vaultPool = nullptr; vaultPoolSize = 0;
+}
 
 // Call `handleLine(line)` for each '\n'-separated line of text.
 template <typename LineHandler>
@@ -50,23 +62,56 @@ static void copyField(char *dest, const String &source, int maxLength) {
   dest[maxLength] = 0;
 }
 
+// Copy up to maxLength chars of source into the pool at *used; returns its offset.
+static size_t poolAppend(size_t *used, const String &source, int maxLength) {
+  size_t offset = *used, length = source.length();
+  if (length > (size_t)maxLength) length = maxLength;
+  memcpy(vaultPool + offset, source.c_str(), length);
+  vaultPool[offset + length] = 0;
+  *used += length + 1;
+  return offset;
+}
+
+// Two passes: size the pool, then fill entries (secret/site point into it).
 static void vaultParseBlob() {
+  static const char *const EMPTY = "";
+  vaultBlobHash = 2166136261u;
+  for (int k = 0; k < (int)vaultBlob.length(); k++) vaultBlobHash = (vaultBlobHash ^ (uint8_t)vaultBlob[k]) * 16777619u;
+  vaultBlobLength = vaultBlob.length();
   vault.count = 0;
+  vaultPoolFree();
+  size_t poolNeeded = 0;
+  int lineCount = 0;
   forEachLine(vaultBlob, [&](const String &line) {
-    if (vault.count >= VAULT_MAX) return false;
+    if (lineCount >= VAULT_MAX) return false;
+    ParsedEntry parsed;
+    if (parseEntry(line, parsed)) {
+      lineCount++;
+      poolNeeded += min((int)parsed.secret.length(), VAULT_PW_LEN) + 1;
+      poolNeeded += min((int)parsed.site.length(), VAULT_SITE_LEN) + 1;
+    }
+    return true;
+  });
+  if (lineCount == 0) return;
+  vaultPool = (char *)malloc(poolNeeded);
+  if (!vaultPool) { reportSaveStage("no memory for list"); return; }
+  vaultPoolSize = poolNeeded;
+  size_t used = 0;
+  forEachLine(vaultBlob, [&](const String &line) {
+    if (vault.count >= lineCount) return false;
     ParsedEntry parsed;
     if (parseEntry(line, parsed)) {
       VaultEntry &entry = vault.entries[vault.count++];
       copyField(entry.name, parsed.label, VAULT_NAME_LEN);
       copyField(entry.username, parsed.username, VAULT_USER_LEN);
-      copyField(entry.secret, parsed.secret, VAULT_PW_LEN);
+      entry.secret = vaultPool + poolAppend(&used, parsed.secret, VAULT_PW_LEN);
+      entry.site = parsed.site.length() ? vaultPool + poolAppend(&used, parsed.site, VAULT_SITE_LEN) : EMPTY;
       entry.tabCount = parsed.tabCount;
       entry.kind = parsed.isCard ? KIND_CARD : parsed.isTotp ? KIND_TOTP : KIND_PW;
       entry.pressEnter = parsed.pressEnter ? 1 : 0;
       entry.favorite = parsed.favorite ? 1 : 0;
       entry.icon = parsed.icon;
       entry.backupCodeCount = parsed.backupCodeCount;
-      copyField(entry.site, parsed.site, VAULT_SITE_LEN);
       copyField(entry.expiry, parsed.expiry, 5);
       copyField(entry.cvv, parsed.cvv, 4);
     }
@@ -111,6 +156,7 @@ static String cardLine(const String &name, const String &number, const String &e
 // Rewrite every line in canonical form (old space-format lines included).
 static String normalizeLines(const String &raw) {
   String normalized = "";
+  normalized.reserve(raw.length() + raw.length() / 8 + 64);   // grow in place, not by realloc copies
   forEachLine(raw, [&](const String &line) {
     ParsedEntry parsed;
     if (parseEntry(line, parsed)) {
@@ -131,17 +177,43 @@ static String normalizeLines(const String &raw) {
 // After login: decrypt /lock.bin (create it empty if missing), sort, parse.
 static void vaultLoad() {
   if (!LittleFS.exists("/lock.bin")) encryptToFile("/lock.bin", "");
-  vaultBlob = sortAllEntries(normalizeLines(decryptFromFile("/lock.bin")));
+  { String drop = std::move(vaultBlob); }
+  String sorted;
+  {                                           // one step at a time: at most two vault-sized copies
+    String normalized;
+    { String raw = decryptFromFile("/lock.bin"); normalized = normalizeLines(raw); }
+    sorted = sortAllEntries(normalized);
+  }
+  vaultBlob = std::move(sorted);
   vaultParseBlob();
 }
 
 // Replace the whole vault with these lines (unsorted, header allowed).
-static bool vaultCommit(const String &rawLines) {
-  reportSaveStage("tidying lines");
-  String normalized = normalizeLines(rawLines);
-  reportSaveStage("sorting");
-  String sorted = sortAllEntries(normalized);
-  normalized = String();
+// Takes the text by value: callers std::move big buffers in. Each stage's
+// buffer is freed by leaving its scope (assigning String() may keep the
+// old allocation), so a 1024-entry save holds at most two copies at a time.
+// skipIfUnchanged: a save whose text matches the stored vault skips the flash
+// write. Only for edits; a re-key (new PIN) must always rewrite.
+static bool vaultCommit(String rawLines, bool skipIfUnchanged = false) {
+  String sorted;
+  {
+    String normalized;
+    {
+      String raw = std::move(rawLines);
+      reportSaveStage("tidying lines");
+      normalized = normalizeLines(raw);
+    }
+    reportSaveStage("sorting");
+    sorted = sortAllEntries(normalized);
+  }
+  uint32_t hash = 2166136261u;
+  for (int k = 0; k < (int)sorted.length(); k++) hash = (hash ^ (uint8_t)sorted[k]) * 16777619u;
+  bool unchanged = skipIfUnchanged && vault.count > 0 && hash == vaultBlobHash && (uint32_t)sorted.length() == vaultBlobLength;
+  if (unchanged) {                            // same text: skip the flash write
+    reportSaveStage("unchanged");
+    if (vaultBlob.length() == 0) vaultBlob = std::move(sorted);
+    return true;
+  }
   if (!encryptToFile("/lock.bin", sorted)) return false;
   reportSaveStage("loading list");
   vaultBlob = std::move(sorted);              // move: avoids a second vault-sized buffer
@@ -153,14 +225,14 @@ static bool vaultAdd(const char *name, const char *password, const char *usernam
   if (!*name || !*password) return false;
   String updated = vaultBlob;
   sortedInsert(updated, String(name) + "\t" + username + "\t" + password);
-  return vaultCommit(updated);
+  return vaultCommit(std::move(updated));
 }
 
 static bool vaultAddCard(const char *name, const char *number, const char *expiry, const char *cvv) {
   if (!*name || !*number) return false;
   String updated = vaultBlob;
   sortedInsert(updated, cardLine(name, number, expiry, cvv));
-  return vaultCommit(updated);
+  return vaultCommit(std::move(updated));
 }
 
 static bool vaultAddTotp(const char *name, const char *secret, int digits = 6, int period = 30) {
@@ -169,7 +241,7 @@ static bool vaultAddTotp(const char *name, const char *secret, int digits = 6, i
   String updated = vaultBlob;
   sortedInsert(updated, totpLine(name, normalizedSecret, digits, period, false, false));
   memset(normalizedSecret, 0, sizeof(normalizedSecret));
-  return vaultCommit(updated);
+  return vaultCommit(std::move(updated));
 }
 
 // Delete the entry at index (counting non-empty lines of vaultBlob).
@@ -181,7 +253,7 @@ static bool vaultDel(int index) {
     if (line.length()) { if (lineNumber++ != index) remaining += line + "\n"; }
     return true;
   });
-  return vaultCommit(remaining);
+  return vaultCommit(std::move(remaining));
 }
 
 // Backup codes of 2FA entry `index`, read from its stored line. Returns the count.
@@ -202,7 +274,10 @@ static int totpBackups(int index, String codes[TOTP_MAX_BACKUPS]) {
   return found;
 }
 
-static void vaultForget() { vaultBlob = ""; vault.count = 0; }
+static void vaultForget() {
+  { String drop = std::move(vaultBlob); }    // (assigning "" can keep the old buffer)
+  vault.count = 0; vaultPoolFree();
+}
 
 // Rebuild the stored text from the in-RAM entries (after an on-device edit).
 static bool vaultRewriteFromEntries() {
@@ -221,13 +296,19 @@ static bool vaultRewriteFromEntries() {
                         entry.pressEnter, entry.favorite, entry.icon, entry.site) + "\n";
     }
   }
-  return vaultCommit(rebuilt);
+  return vaultCommit(std::move(rebuilt));
 }
 
 static bool vaultSetPw(int index, const char *password) {
   if (index < 0 || index >= vault.count || !*password) return false;
-  copyField(vault.entries[index].secret, password, VAULT_PW_LEN);
-  return vaultRewriteFromEntries();
+  char newSecret[VAULT_PW_LEN + 1];
+  strncpy(newSecret, password, VAULT_PW_LEN); newSecret[VAULT_PW_LEN] = 0;
+  const char *oldSecret = vault.entries[index].secret;
+  vault.entries[index].secret = newSecret;          // the commit reparses into a new pool
+  bool saved = vaultRewriteFromEntries();
+  if (!saved) vault.entries[index].secret = oldSecret;
+  memset(newSecret, 0, sizeof(newSecret));
+  return saved;
 }
 
 // ---- list UI state shared with the sketch ---------------------------------

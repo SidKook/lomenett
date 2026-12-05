@@ -19,6 +19,20 @@ static const int   PBKDF2_ITERATIONS = 5000;
 #define IV_LEN   16
 #define VAULT_BIN_SIZE_SE_BOUND (SALT_LEN + IV_LEN + 32 + 2)
 static AESLib aesLib;
+
+// AES-128-CBC in place over whole 16-byte blocks; iv is updated, so calls
+// chain. Same bytes as aesLib.encrypt()/decrypt() on block-aligned data,
+// but those take a uint16_t length (a vault over 64 KB had its tail left
+// as plaintext) and copy the whole input onto the stack.
+static AES aesCbc;
+static void cbcEncryptInPlace(uint8_t *data, size_t length, const byte *key, byte iv[IV_LEN]) {
+  aesCbc.set_key(key, 128);
+  aesCbc.cbc_encrypt(data, data, length / 16, iv);
+}
+static void cbcDecryptInPlace(uint8_t *data, size_t length, const byte *key, byte iv[IV_LEN]) {
+  aesCbc.set_key(key, 128);
+  aesCbc.cbc_decrypt(data, data, length / 16, iv);
+}
 static byte sessionKey[16] = {};
 static bool sessionKeyReady = false;
 static char boardID[2 * PICO_UNIQUE_BOARD_ID_SIZE_BYTES + 1];
@@ -65,6 +79,24 @@ static void buildDeviceSalt(const byte *salt, byte *deviceSalt24) {
 static void (*saveStageHook)(const char *stepName) = nullptr;
 static void reportSaveStage(const char *stepName) { if (saveStageHook) saveStageHook(stepName); }
 
+// ---- plain-text detector
+// Encrypted bytes are ~38% printable, so 32 printable bytes in a row happen
+// by chance about once in 10^14 positions; any text has them everywhere.
+#define TEXT_RUN_MIN 32
+static bool isTextByte(uint8_t b) { return (b >= 0x20 && b < 0x7F) || b == '\t' || b == '\n' || b == '\r'; }
+// Calls report(offset, length) for each text run >= TEXT_RUN_MIN (never the
+// content); returns how many there were.
+template <typename Report>
+static int findTextRuns(const uint8_t *data, size_t length, Report report) {
+  int runs = 0; size_t start = 0;
+  for (size_t i = 0; i <= length; i++) {
+    if (i < length && isTextByte(data[i])) continue;
+    if (i - start >= TEXT_RUN_MIN) { report(start, i - start); runs++; }
+    start = i + 1;
+  }
+  return runs;
+}
+
 // ---- encrypted files
 // Written to <path>.tmp then renamed over <path>, so a power cut never
 // leaves a truncated vault.
@@ -79,7 +111,13 @@ static bool encryptToFile(const char *path, const String &plaintext) {
   memcpy(buffer, plaintext.c_str(), length);
   byte iv[IV_LEN], ivWorking[IV_LEN];
   roscRandomBytes(iv, IV_LEN); memcpy(ivWorking, iv, IV_LEN);
-  aesLib.encrypt(buffer, paddedLength, buffer, sessionKey, 128, ivWorking);
+  cbcEncryptInPlace(buffer, paddedLength, sessionKey, ivWorking);
+  // Never write text to flash: refuse the save if any of it came out readable.
+  if (length >= TEXT_RUN_MIN && findTextRuns(buffer, paddedLength, [](size_t, size_t) {}) > 0) {
+    memset(buffer, 0, paddedLength); free(buffer);
+    reportSaveStage("encryption check failed");
+    return false;
+  }
 
   reportSaveStage("writing flash");
   String tempPath = String(path) + ".tmp";
@@ -105,7 +143,7 @@ static String decryptFromFile(const char *path) {
   uint8_t *buffer = (uint8_t*)malloc(cipherLength + 1);
   if (!buffer) { file.close(); return ""; }
   file.read(buffer, cipherLength); file.close();
-  aesLib.decrypt(buffer, cipherLength, buffer, sessionKey, 128, iv);
+  cbcDecryptInPlace(buffer, cipherLength, sessionKey, iv);
   buffer[cipherLength] = 0;
   String plaintext = (char*)buffer;
   memset(buffer, 0, cipherLength); free(buffer);

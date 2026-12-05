@@ -7,23 +7,64 @@
 extern Print &LogRef;
 
 #define MSC_BLOCK  512
-#define MSC_BLOCKS 200                       // 100 KB: boot, FAT, root dir, 197 data clusters
+#define MSC_BLOCKS 448                       // 224 KB: boot, 2 FAT sectors, root dir, 444 data clusters
+#define MSC_FAT_SECTORS 2                    // FAT12: 446 entries x 1.5 bytes = 669 bytes
 #define MSC_SECTOR_BOOT 0
 #define MSC_SECTOR_FAT  1
-#define MSC_SECTOR_ROOT 2                    // data cluster N lives in sector N + 1
+#define MSC_SECTOR_ROOT (MSC_SECTOR_FAT + MSC_FAT_SECTORS)
+#define MSC_SECTOR_DATA (MSC_SECTOR_ROOT + 1)
+#define MSC_CLUSTER_SECTOR(cluster) ((cluster) - 2 + MSC_SECTOR_DATA)
+#define MSC_DATA_CLUSTERS (MSC_BLOCKS - MSC_SECTOR_DATA)
 #define MSC_ROOT_ENTRIES 16
 
 #define MSC_MODE_EDIT    0
 #define MSC_MODE_BACKUP  1                   // drive holds BACKUP.LMB for export
 #define MSC_MODE_RESTORE 2                   // empty drive; user drops BACKUP.LMB
 
-static uint8_t mscDisk[MSC_BLOCKS][MSC_BLOCK];
+static uint8_t *mscSectors[MSC_BLOCKS];
+static int mscSectorCount = 0;                // allocated sectors
+static bool mscDiskLive = false;              // built and not yet dropped
+static uint32_t mscBuiltHash[3];              // SECRETS/CARDS/2FA text as built, to spot edits
 static Adafruit_USBD_MSC usb_msc;
 static volatile bool mscReady = false;       // medium present
 static volatile uint32_t mscLastWrite = 0;   // millis of the last host write, 0 = clean
 static volatile bool mscEjected = false;
 static int mscMode = MSC_MODE_EDIT;
-String mscBackupText;                        // built for export / captured on restore
+// Backup export / restore: the encrypted vault, binary. The drive's
+// BACKUP.LMB is its hex text form (2x the size), made on the fly.
+struct BackupData {
+  byte salt[SALT_LEN], iv[IV_LEN];
+  uint8_t *cipher = nullptr;                  // cipherLength + 1 bytes
+  uint32_t cipherLength = 0;
+};
+static BackupData mscBackup;
+static void mscBackupFree() {
+  if (mscBackup.cipher) { memset(mscBackup.cipher, 0, mscBackup.cipherLength + 1); free(mscBackup.cipher); }
+  mscBackup.cipher = nullptr; mscBackup.cipherLength = 0;
+}
+#define BACKUP_MAX_CIPHER (256u * 1024)
+// File: "LMBK1\r\n" hex(salt) "\r\n" hex(iv) "\r\n" hex(cipher) "\r\n"
+static uint32_t backupFileSize() { return 7 + 2 * SALT_LEN + 2 + 2 * IV_LEN + 2 + 2 * mscBackup.cipherLength + 2; }
+static char backupFileByte(uint32_t offset) {
+  static const char HEX_DIGITS[] = "0123456789ABCDEF";
+  auto hexAt = [](const uint8_t *data, uint32_t pos) { uint8_t b = data[pos / 2]; return HEX_DIGITS[(pos & 1) ? (b & 15) : (b >> 4)]; };
+  if (offset < 7) return "LMBK1\r\n"[offset];
+  offset -= 7;
+  if (offset < 2 * SALT_LEN) return hexAt(mscBackup.salt, offset);
+  offset -= 2 * SALT_LEN;
+  if (offset < 2) return "\r\n"[offset];
+  offset -= 2;
+  if (offset < 2 * IV_LEN) return hexAt(mscBackup.iv, offset);
+  offset -= 2 * IV_LEN;
+  if (offset < 2) return "\r\n"[offset];
+  offset -= 2;
+  if (offset < 2 * mscBackup.cipherLength) return hexAt(mscBackup.cipher, offset);
+  offset -= 2 * mscBackup.cipherLength;
+  if (offset < 2) return "\r\n"[offset];
+  return 0;
+}
+static int mscVirtualStart = 0, mscVirtualSectors = 0;   // BACKUP.LMB's sectors, served by backupFileByte
+static bool mscRestoreReload = false;         // vault set aside for the restore drive; reload when it closes
 
 static const char README_TXT[] =
   "Lomenett Vault\r\n"
@@ -58,6 +99,37 @@ static const char *TOTP_HEADER = "Label\tSecret(Base32 or otpauth://)\tDigits\tP
 #define SECRETS_SIG "Label\tUsername(Optional)"
 #define CARDS_SIG   "Label\tCardNumber"
 
+// ---- sector store ------------------------------------------------------------
+static uint8_t *mscSector(int block, bool create) {
+  if (block < 0 || block >= MSC_BLOCKS) return nullptr;
+  if (!mscSectors[block] && create) {
+    mscSectors[block] = (uint8_t *)calloc(1, MSC_BLOCK);
+    if (mscSectors[block]) mscSectorCount++;
+  }
+  return mscSectors[block];
+}
+static uint8_t mscGetByte(uint32_t address) {
+  const uint8_t *sector = mscSectors[address / MSC_BLOCK];
+  return sector ? sector[address % MSC_BLOCK] : 0;
+}
+static bool mscSetByte(uint32_t address, uint8_t value) {
+  uint8_t *sector = mscSector(address / MSC_BLOCK, true);
+  if (!sector) return false;
+  sector[address % MSC_BLOCK] = value;
+  return true;
+}
+// Wipe and free every sector (the drive can hold typed passwords).
+static void mscFreeDisk() {
+  for (int i = 0; i < MSC_BLOCKS; i++) {
+    uint8_t *sector = mscSectors[i];
+    if (!sector) continue;
+    mscSectors[i] = nullptr;
+    memset(sector, 0, MSC_BLOCK); free(sector);
+  }
+  mscSectorCount = 0;
+  mscDiskLive = false;
+}
+
 // ---- FAT12 image -----------------------------------------------------------
 // 32-byte directory entry: 8.3 name, attributes, first cluster, size.
 static void mscDirEntry(uint8_t *entry, const char *name83, uint16_t firstCluster, uint32_t size, uint8_t attributes) {
@@ -72,57 +144,120 @@ static uint32_t dirEntrySize(const uint8_t *entry) {
   return entry[28] | (entry[29] << 8) | (entry[30] << 16) | ((uint32_t)entry[31] << 24);
 }
 
-// FAT12 packs two 12-bit entries into three bytes.
-static void fat12Set(uint8_t *fat, int cluster, uint16_t value) {
-  int offset = cluster * 3 / 2;
-  if (cluster & 1) { fat[offset] = (fat[offset] & 0x0F) | ((value << 4) & 0xF0); fat[offset+1] = value >> 4; }
-  else             { fat[offset] = value & 0xFF; fat[offset+1] = (fat[offset+1] & 0xF0) | ((value >> 8) & 0x0F); }
+// FAT12 packs two 12-bit entries into three bytes (which can straddle the
+// two FAT sectors, so go byte by byte).
+static void fat12Set(int cluster, uint16_t value) {
+  uint32_t address = MSC_SECTOR_FAT * MSC_BLOCK + cluster * 3 / 2;
+  uint8_t low = mscGetByte(address), high = mscGetByte(address + 1);
+  if (cluster & 1) { low = (low & 0x0F) | ((value << 4) & 0xF0); high = value >> 4; }
+  else             { low = value & 0xFF; high = (high & 0xF0) | ((value >> 8) & 0x0F); }
+  mscSetByte(address, low); mscSetByte(address + 1, high);
 }
-static uint16_t fat12Get(const uint8_t *fat, int cluster) {
-  int offset = cluster * 3 / 2;
-  return (cluster & 1) ? ((fat[offset] >> 4) | (fat[offset+1] << 4)) : (fat[offset] | ((fat[offset+1] & 0x0F) << 8));
+static uint16_t fat12Get(int cluster) {
+  uint32_t address = MSC_SECTOR_FAT * MSC_BLOCK + cluster * 3 / 2;
+  uint8_t low = mscGetByte(address), high = mscGetByte(address + 1);
+  return (cluster & 1) ? ((low >> 4) | (high << 4)) : (low | ((high & 0x0F) << 8));
 }
 
-// Write a file into consecutive clusters from firstCluster; returns the next free cluster.
+// Write a file into consecutive clusters from firstCluster; returns the next
+// free cluster, or -1 if it doesn't fit / RAM ran out.
 static int mscPlaceFile(const char *name83, int dirSlot, const uint8_t *data, uint32_t size, int firstCluster) {
-  uint8_t *fat = mscDisk[MSC_SECTOR_FAT];
   int cluster = firstCluster;
   int clusterCount = (size + MSC_BLOCK - 1) / MSC_BLOCK;
   if (clusterCount == 0) clusterCount = 1;
+  if (firstCluster < 2 || firstCluster - 2 + clusterCount > MSC_DATA_CLUSTERS) return -1;
   for (int i = 0; i < clusterCount; i++) {
-    uint8_t *sector = mscDisk[cluster + 1];
-    memset(sector, 0, MSC_BLOCK);
+    uint8_t *sector = mscSector(MSC_CLUSTER_SECTOR(cluster), true);
+    if (!sector) return -1;
     uint32_t offset = i * MSC_BLOCK, length = size - offset;
     if (length > MSC_BLOCK) length = MSC_BLOCK;
     if (offset < size) memcpy(sector, data + offset, length);
-    fat12Set(fat, cluster, (i == clusterCount - 1) ? 0xFFF : cluster + 1);
+    fat12Set(cluster, (i == clusterCount - 1) ? 0xFFF : cluster + 1);
     cluster++;
   }
-  mscDirEntry(&mscDisk[MSC_SECTOR_ROOT][dirSlot * 32], name83, firstCluster, size, 0x20);
+  uint8_t *root = mscSector(MSC_SECTOR_ROOT, true);
+  if (!root) return -1;
+  mscDirEntry(&root[dirSlot * 32], name83, firstCluster, size, 0x20);
   return cluster;
 }
 
+// Appends a file's bytes straight into consecutive clusters, so building
+// SECRETS.TXT for 1024 entries needs no full-size String first.
+struct MscWriter {
+  int firstCluster, cluster, used = 0;   // used: bytes in the current cluster
+  uint32_t size = 0;
+  bool ok = true;
+  explicit MscWriter(int startCluster) : firstCluster(startCluster), cluster(startCluster) {
+    if (startCluster < 2) ok = false;
+  }
+  void write(const char *data, uint32_t length) {
+    while (ok && length) {
+      if (used == MSC_BLOCK) {
+        if (cluster + 1 >= 2 + MSC_DATA_CLUSTERS) { ok = false; return; }
+        fat12Set(cluster, cluster + 1); cluster++; used = 0;
+      }
+      uint8_t *sector = mscSector(MSC_CLUSTER_SECTOR(cluster), true);
+      if (!sector) { ok = false; return; }
+      uint32_t chunk = min((uint32_t)(MSC_BLOCK - used), length);
+      memcpy(sector + used, data, chunk);
+      used += chunk; size += chunk; data += chunk; length -= chunk;
+    }
+  }
+  void write(const String &text) { write(text.c_str(), text.length()); }
+  // Ends the chain and adds the directory entry; returns the next free cluster or -1.
+  int finish(const char *name83, int dirSlot) {
+    if (!ok || cluster - 2 >= MSC_DATA_CLUSTERS || !mscSector(MSC_CLUSTER_SECTOR(cluster), true)) return -1;
+    fat12Set(cluster, 0xFFF);
+    uint8_t *root = mscSector(MSC_SECTOR_ROOT, true);
+    if (!root) return -1;
+    mscDirEntry(&root[dirSlot * 32], name83, firstCluster, size, 0x20);
+    return cluster + 1;
+  }
+};
+
+// Empty FAT12 volume: boot sector, FAT, volume label.
+static bool mscFormat() {
+  mscFreeDisk();
+  mscVirtualSectors = 0;
+  uint8_t *boot = mscSector(MSC_SECTOR_BOOT, true);
+  uint8_t *root = mscSector(MSC_SECTOR_ROOT, true);
+  if (!boot || !root) return false;
+  static const uint8_t BOOT_SECTOR[] = {
+    0xEB,0x3C,0x90, 'M','S','D','O','S','5','.','0',   // jump, OEM name
+    0x00,0x02, 0x01, 0x01,0x00, 0x01,                   // 512 B/sector, 1 sector/cluster, 1 reserved, 1 FAT
+    0x10,0x00,                                          // 16 root entries
+    MSC_BLOCKS & 0xFF, MSC_BLOCKS >> 8, 0xF8,           // sector count, media
+    MSC_FAT_SECTORS,0x00,                               // sectors per FAT
+    0x01,0x00, 0x01,0x00, 0,0,0,0, 0,0,0,0,             // geometry, hidden, large count
+    0x80, 0x00, 0x29, 0x4C,0x4F,0x4D,0x31 };            // drive, sig, serial "LOM1"
+  memcpy(boot, BOOT_SECTOR, sizeof(BOOT_SECTOR));
+  memcpy(boot + 43, "LOMENETT   ", 11);
+  memcpy(boot + 54, "FAT12   ", 8);
+  boot[510] = 0x55; boot[511] = 0xAA;
+  fat12Set(0, 0xFF8); fat12Set(1, 0xFFF);                         // F8 FF FF
+  mscDirEntry(&root[0], "LOMENETT   ", 0, 0, 0x08);   // volume label
+  return true;
+}
+
 // SECRETS.TXT / CARDS.TXT / 2FA.TXT contents, secrets masked.
-static String buildSecretsText() {
-  String text = String(SECRETS_HEADER) + "\r\n";
+static void writeSecretsText(MscWriter &out) {
+  out.write(String(SECRETS_HEADER) + "\r\n");
   for (int i = 0; i < vault.count; i++) {
     const VaultEntry &entry = vault.entries[i];
     if (entry.kind) continue;
-    text += pwLine(entry.name, entry.username, PW_MASK, entry.tabCount, entry.pressEnter, entry.favorite, entry.icon, entry.site) + "\r\n";
+    out.write(pwLine(entry.name, entry.username, PW_MASK, entry.tabCount, entry.pressEnter, entry.favorite, entry.icon, entry.site) + "\r\n");
   }
-  return text;
 }
-static String buildCardsText() {
-  String text = "Label\tCardNumber\tExp(MM/YY)\tCVV\r\n";
+static void writeCardsText(MscWriter &out) {
+  out.write("Label\tCardNumber\tExp(MM/YY)\tCVV\r\n");
   for (int i = 0; i < vault.count; i++) {
     const VaultEntry &entry = vault.entries[i];
     if (entry.kind != KIND_CARD) continue;
-    text += String(entry.name) + "\t" + PW_MASK + "\t" + entry.expiry + "\t***\r\n";
+    out.write(String(entry.name) + "\t" + PW_MASK + "\t" + entry.expiry + "\t***\r\n");
   }
-  return text;
 }
-static String buildTotpText() {
-  String text = String(TOTP_HEADER) + "\r\n";
+static void writeTotpText(MscWriter &out) {
+  out.write(String(TOTP_HEADER) + "\r\n");
   for (int i = 0; i < vault.count; i++) {
     const VaultEntry &entry = vault.entries[i];
     if (entry.kind != KIND_TOTP) continue;
@@ -131,95 +266,192 @@ static String buildTotpText() {
     String line = totpLine(entry.name, PW_MASK, totpDigits(entry.expiry), totpPeriod(entry.cvv),
                            entry.pressEnter, entry.favorite, entry.icon, maskedCodes, entry.backupCodeCount);
     int markerAt = line.indexOf("\t$TOTP");
-    text += line.substring(0, markerAt) + line.substring(markerAt + 6) + "\r\n";   // the file implies $TOTP
+    out.write(line.substring(0, markerAt) + line.substring(markerAt + 6) + "\r\n");   // the file implies $TOTP
   }
-  return text;
 }
 
-static void mscBuildImage() {
-  memset(mscDisk, 0, sizeof(mscDisk));
-  uint8_t *boot = mscDisk[MSC_SECTOR_BOOT];
-  static const uint8_t BOOT_SECTOR[] = {
-    0xEB,0x3C,0x90, 'M','S','D','O','S','5','.','0',   // jump, OEM name
-    0x00,0x02, 0x01, 0x01,0x00, 0x01,                   // 512 B/sector, 1 sector/cluster, 1 reserved, 1 FAT
-    0x10,0x00, MSC_BLOCKS,0x00, 0xF8, 0x01,0x00,        // 16 root entries, sector count, media, 1 sector/FAT
-    0x01,0x00, 0x01,0x00, 0,0,0,0, 0,0,0,0,             // geometry, hidden, large count
-    0x80, 0x00, 0x29, 0x4C,0x4F,0x4D,0x31 };            // drive, sig, serial "LOM1"
-  memcpy(boot, BOOT_SECTOR, sizeof(BOOT_SECTOR));
-  memcpy(boot + 43, "LOMENETT   ", 11);
-  memcpy(boot + 54, "FAT12   ", 8);
-  boot[510] = 0x55; boot[511] = 0xAA;
-  uint8_t *fat = mscDisk[MSC_SECTOR_FAT]; fat[0] = 0xF8; fat[1] = 0xFF; fat[2] = 0xFF;
-  mscDirEntry(&mscDisk[MSC_SECTOR_ROOT][0], "LOMENETT   ", 0, 0, 0x08);   // volume label
+static uint32_t mscSigHash(const char *header);
 
+static bool mscBuildImage() {
+  if (mscMode == MSC_MODE_RESTORE && (vault.count > 0 || vaultBlob.length() > 0)) {
+    vaultForget();                          // RAM for the dropped file (~2x the vault, as hex) and its decode;
+    mscRestoreReload = true;                // mscCaptureBackup() reloads it from flash
+  }
+  if (!mscFormat()) { mscFreeDisk(); return false; }
   const char *readme =
       mscMode == MSC_MODE_BACKUP  ? "Lomenett Vault - BACKUP\r\nCopy BACKUP.LMB somewhere safe. It is encrypted\r\nwith your PIN and can be restored onto any device.\r\n" :
       mscMode == MSC_MODE_RESTORE ? "Lomenett Vault - RESTORE\r\nDrop your BACKUP.LMB file here, then eject. You\r\nwill be asked for the PIN it was made with.\r\n" :
                                     README_TXT;
   int nextCluster = mscPlaceFile("README  TXT", 1, (const uint8_t*)readme, strlen(readme), 2);
-  if (mscMode == MSC_MODE_BACKUP) {
-    mscPlaceFile("BACKUP  LMB", 2, (const uint8_t*)mscBackupText.c_str(), mscBackupText.length(), nextCluster);
+  if (mscMode == MSC_MODE_BACKUP && nextCluster > 0) {      // BACKUP.LMB: FAT chain + entry, bytes made on read
+    uint32_t size = backupFileSize();
+    int clusterCount = (size + MSC_BLOCK - 1) / MSC_BLOCK;
+    if (!mscBackup.cipher || nextCluster - 2 + clusterCount > MSC_DATA_CLUSTERS) nextCluster = -1;
+    else {
+      for (int i = 0; i < clusterCount; i++) fat12Set(nextCluster + i, i == clusterCount - 1 ? 0xFFF : nextCluster + i + 1);
+      mscDirEntry(&mscSector(MSC_SECTOR_ROOT, true)[2 * 32], "BACKUP  LMB", nextCluster, size, 0x20);
+      mscVirtualStart = MSC_CLUSTER_SECTOR(nextCluster); mscVirtualSectors = clusterCount;
+      nextCluster += clusterCount;
+    }
   } else if (mscMode == MSC_MODE_EDIT) {
-    String secrets = buildSecretsText();
-    nextCluster = mscPlaceFile("SECRETS TXT", 2, (const uint8_t*)secrets.c_str(), secrets.length(), nextCluster);
-    String cards = buildCardsText();
-    nextCluster = mscPlaceFile("CARDS   TXT", 3, (const uint8_t*)cards.c_str(), cards.length(), nextCluster);
-    String totp = buildTotpText();
-    mscPlaceFile("2FA     TXT", 4, (const uint8_t*)totp.c_str(), totp.length(), nextCluster);
+    { MscWriter out(nextCluster); writeSecretsText(out); nextCluster = out.finish("SECRETS TXT", 2); }
+    { MscWriter out(nextCluster); writeCardsText(out);   nextCluster = out.finish("CARDS   TXT", 3); }
+    { MscWriter out(nextCluster); writeTotpText(out);    nextCluster = out.finish("2FA     TXT", 4); }
   }
+  if (nextCluster < 0) { LogRef.println("  drive: out of RAM building image"); mscFreeDisk(); return false; }
+  mscBuiltHash[0] = mscSigHash(SECRETS_SIG);
+  mscBuiltHash[1] = mscSigHash(CARDS_SIG);
+  mscBuiltHash[2] = mscSigHash(TOTP_SIG);
+  mscDiskLive = true;
+  return true;
 }
 
-// First file with this 3-letter extension, read by following its FAT chain.
-static String mscReadFile(const char *extension3) {
-  uint8_t *root = mscDisk[MSC_SECTOR_ROOT];
+// A file on the drive, read in place by following its FAT chain.
+struct MscFile {
+  uint16_t clusters[MSC_DATA_CLUSTERS];
+  int clusterCount = 0;
+  int size = 0;
+  int length() const { return size; }
+  char operator[](int pos) const {
+    if (pos < 0 || pos >= size) return 0;
+    const uint8_t *sector = mscSectors[MSC_CLUSTER_SECTOR(clusters[pos / MSC_BLOCK])];
+    return sector ? (char)sector[pos % MSC_BLOCK] : 0;
+  }
+};
+static MscFile mscFoundFile;                  // static: too big for the stack
+
+// First file with this 3-letter extension. Returns nullptr if absent/broken.
+static const MscFile *mscFindFile(const char *extension3) {
+  const uint8_t *root = mscSectors[MSC_SECTOR_ROOT];
+  if (!root) return nullptr;
   int firstCluster = -1; uint32_t size = 0;
   for (int i = 0; i < MSC_ROOT_ENTRIES; i++) {
-    uint8_t *entry = &root[i * 32];
+    const uint8_t *entry = &root[i * 32];
     bool unusedOrDeleted = entry[0] == 0 || entry[0] == 0xE5;
     bool volumeLabelOrLongName = (entry[11] & 0x08) || (entry[11] & 0x0F) == 0x0F;
     if (unusedOrDeleted || volumeLabelOrLongName) continue;
     if (!memcmp(entry + 8, extension3, 3)) { firstCluster = dirEntryCluster(entry); size = dirEntrySize(entry); break; }
   }
-  if (firstCluster < 2 || size == 0 || size > (uint32_t)(MSC_BLOCKS - 3) * MSC_BLOCK) return "";
-  String contents; contents.reserve(size + 1);
-  uint32_t bytesRead = 0;
-  int cluster = firstCluster, guard = 0;
-  while (cluster >= 2 && cluster < 0xFF8 && bytesRead < size && guard++ < MSC_BLOCKS) {
-    uint32_t length = size - bytesRead;
-    if (length > MSC_BLOCK) length = MSC_BLOCK;
-    for (uint32_t k = 0; k < length; k++) contents += (char)mscDisk[cluster + 1][k];
-    bytesRead += length;
-    cluster = fat12Get(mscDisk[MSC_SECTOR_FAT], cluster);
+  if (firstCluster < 2 || size == 0 || size > (uint32_t)MSC_DATA_CLUSTERS * MSC_BLOCK) return nullptr;
+  MscFile &file = mscFoundFile;
+  file.clusterCount = 0; file.size = 0;
+  int needed = (size + MSC_BLOCK - 1) / MSC_BLOCK;
+  int cluster = firstCluster;
+  while (file.clusterCount < needed && cluster >= 2 && cluster < 2 + MSC_DATA_CLUSTERS) {
+    file.clusters[file.clusterCount++] = cluster;
+    cluster = fat12Get(cluster);
   }
+  if (file.clusterCount == 0) return nullptr;
+  file.size = file.clusterCount < needed ? file.clusterCount * MSC_BLOCK : (int)size;   // truncated chain: what's there
+  return &file;
+}
+
+static String mscReadFile(const char *extension3) {
+  const MscFile *file = mscFindFile(extension3);
+  if (!file) return "";
+  String contents; contents.reserve(file->size + 1);
+  for (int k = 0; k < file->size; k++) contents += (*file)[k];
   return contents;
 }
 
-// Restore mode: capture a dropped BACKUP.LMB into mscBackupText.
+// Restore mode: decode a dropped BACKUP.LMB, in place on the drive, into
+// mscBackup.
+static bool mscDecodeBackup() {
+  mscBackupFree();
+  const MscFile *found = mscFindFile("LMB");
+  if (!found) return false;
+  const MscFile &file = *found;
+  const int size = file.length();
+  for (int k = 0; k < 5; k++) if (file[k] != "LMBK1"[k]) return false;
+  auto lineEnd = [&](int from) { while (from < size && file[from] != '\n') from++; return from; };
+  auto nibble = [](char ch) { return ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10; };
+  auto hexDigits = [&](int from, int to) { uint32_t n = 0; for (int p = from; p < to; p++) if (isxdigit((unsigned char)file[p])) n++; return n; };
+  auto decode = [&](int from, int to, uint8_t *out, uint32_t capacity) {
+    uint32_t n = 0; int high = -1;
+    for (int p = from; p < to && n < capacity; p++) {
+      char ch = file[p];
+      if (!isxdigit((unsigned char)ch)) continue;
+      if (high < 0) high = nibble(ch); else { out[n++] = (high << 4) | nibble(ch); high = -1; }
+    }
+    return n;
+  };
+  int saltStart = lineEnd(0) + 1, saltEnd = lineEnd(saltStart);
+  int ivStart = saltEnd + 1, ivEnd = lineEnd(ivStart);
+  int cipherStart = ivEnd + 1, cipherEnd = lineEnd(cipherStart);
+  if (cipherStart >= size) return false;
+  if (hexDigits(saltStart, saltEnd) != 2 * SALT_LEN || hexDigits(ivStart, ivEnd) != 2 * IV_LEN) return false;
+  uint32_t cipherLength = hexDigits(cipherStart, cipherEnd) / 2;
+  if (cipherLength < 32 || cipherLength > BACKUP_MAX_CIPHER || (cipherLength % 16)) return false;
+
+  uint8_t *cipher = (uint8_t*)malloc(cipherLength + 1);
+  if (cipher) {
+    decode(saltStart, saltEnd, mscBackup.salt, SALT_LEN);
+    decode(ivStart, ivEnd, mscBackup.iv, IV_LEN);
+    decode(cipherStart, cipherEnd, cipher, cipherLength);
+    cipher[cipherLength] = 0;
+    mscBackup.cipher = cipher; mscBackup.cipherLength = cipherLength;
+  } else {
+    LogRef.println("  restore: out of RAM for the backup");
+  }
+  return cipher != nullptr;
+}
+// Called when the restore drive closes: capture the file, free the drive,
+// and bring back the vault set aside by mscBuildImage().
 static bool mscCaptureBackup() {
-  String file = mscReadFile("LMB");
-  if (file.indexOf("LMBK1") < 0) return false;
-  mscBackupText = file;
-  return true;
+  bool captured = mscDecodeBackup();
+  mscFreeDisk();
+  if (mscRestoreReload) { mscRestoreReload = false; vaultLoad(); }
+  return captured;
 }
 
-// Find a text file by scanning the whole RAM disk for its header line,
+// Find a text file by scanning the whole drive for its header line,
 // ignoring FAT/directory (immune to how the host lays files out). If the
 // header appears more than once, the longest copy (the edited one) wins.
-// Strips '\r'. Returns "" if absent.
-static String mscReadSig(const char *header) {
-  const uint8_t *disk = &mscDisk[0][0];
-  int diskSize = MSC_BLOCKS * MSC_BLOCK, headerLength = strlen(header);
-  int bestStart = -1, bestLength = 0;
-  for (int i = 0; i + headerLength < diskSize; i++) {
-    if (memcmp(disk + i, header, headerLength)) continue;
-    int end = i;
-    while (end < diskSize && disk[end] != 0x00) end++;     // text runs to the zero padding (no size cap)
-    if (end - i > bestLength) { bestLength = end - i; bestStart = i; }
+// The text runs to the first zero byte. Returns its address, or -1.
+static int32_t mscFindSig(const char *header, int32_t *lengthOut) {
+  const int32_t diskSize = MSC_BLOCKS * MSC_BLOCK;
+  int headerLength = strlen(header);
+  int32_t bestStart = -1, bestLength = 0;
+  for (int block = 0; block < MSC_BLOCKS; block++) {
+    const uint8_t *sector = mscSectors[block];
+    if (!sector) continue;
+    for (int offset = 0; offset < MSC_BLOCK; offset++) {
+      if (sector[offset] != (uint8_t)header[0]) continue;
+      int32_t start = block * MSC_BLOCK + offset;
+      if (start + headerLength >= diskSize) break;
+      int k = 1;
+      while (k < headerLength && mscGetByte(start + k) == (uint8_t)header[k]) k++;
+      if (k < headerLength) continue;
+      int32_t end = start;
+      while (end < diskSize && mscGetByte(end) != 0x00) end++;   // text runs to the zero padding
+      if (end - start > bestLength) { bestLength = end - start; bestStart = start; }
+    }
   }
-  if (bestStart < 0) return "";
-  String text; text.reserve(bestLength + 1);
-  for (int k = bestStart; k < bestStart + bestLength; k++) { char ch = disk[k]; if (ch != '\r') text += ch; }
+  *lengthOut = bestLength;
+  return bestStart;
+}
+
+// That text with '\r' stripped, or "" if absent.
+static String mscReadSig(const char *header) {
+  int32_t length;
+  int32_t start = mscFindSig(header, &length);
+  if (start < 0) return "";
+  String text; text.reserve(length + 1);
+  for (int32_t k = start; k < start + length; k++) { char ch = mscGetByte(k); if (ch != '\r') text += ch; }
   return text;
+}
+
+// Hash of what mscReadSig would return, without copying it.
+static uint32_t mscSigHash(const char *header) {
+  int32_t length;
+  int32_t start = mscFindSig(header, &length);
+  uint32_t hash = 2166136261u;
+  if (start < 0) return 0;
+  for (int32_t k = start; k < start + length; k++) {
+    uint8_t ch = mscGetByte(k);
+    if (ch != '\r') hash = (hash ^ ch) * 16777619u;
+  }
+  return hash;
 }
 
 // ---- CSV import --------------------------------------------------------------
@@ -228,7 +460,8 @@ static void (*mscProgress)(int done, int total) = nullptr;     // optional UI ho
 
 // Parse one CSV record starting at *pos into fields[0..maxFields). Handles
 // quoted fields with commas, quotes and newlines. Returns the field count (0 = end).
-static int csvRecord(const String &csv, int *pos, int csvLength, String *fields, int maxFields) {
+template <typename Text>                                       // String, or an MscFile read in place
+static int csvRecord(const Text &csv, int *pos, int csvLength, String *fields, int maxFields) {
   int fieldIndex = 0;
   String current = "";
   bool inQuotes = false, readAnything = false;
@@ -298,13 +531,16 @@ static uint32_t fnv1aHash(const String &text) {
 // Import a browser password CSV (Google/Chrome: name,url,username,password;
 // Firefox: url,username,password; columns found from the header). One pass,
 // bad rows skipped and counted, vault rewritten once at the end.
-// Returns entries imported, or -1 if there's no .CSV on the drive.
+// Returns entries imported, or -1 if there's no .CSV on the drive. The CSV
+// is parsed in place on the drive, and the drive is dropped afterwards (the
+// caller rebuilds it), so the import never holds a second copy of the file.
 static int mscImportCsv() {
   String newVault; int imported = 0, totalRows = 0;
   mscCsvSkipped = 0;
-  {                                                            // scope frees the CSV text before the commit
-    String csv = mscReadFile("CSV");
-    if (csv.length() == 0) return -1;
+  {
+    const MscFile *csvFile = mscFindFile("CSV");
+    if (!csvFile) return -1;
+    const MscFile &csv = *csvFile;
     int pos = 0, csvLength = csv.length();
     String header[12];
     int headerCount = csvRecord(csv, &pos, csvLength, header, 12);
@@ -312,8 +548,7 @@ static int mscImportCsv() {
     int userColumn = csvColumn(header, headerCount, "username"), passwordColumn = csvColumn(header, headerCount, "password");
     if (passwordColumn < 0) { urlColumn = 0; userColumn = 1; passwordColumn = 2; nameColumn = -1; }   // unknown header: Firefox order
     for (int k = 0; k < csvLength; k++) if (csv[k] == '\n') totalRows++;
-    newVault.reserve(vaultBlob.length() + csvLength);
-    newVault += vaultBlob;                                     // new rows after the vault; sort dedups (last wins)
+    newVault.reserve(min(csvLength, (VAULT_MAX - vault.count) * 96) + 64);   // just the new rows
 
     String row[12];
     // Hashes of labels/users used by this import, to number second accounts.
@@ -374,8 +609,23 @@ static int mscImportCsv() {
       if (mscProgress && (imported % 16 == 0)) mscProgress(imported, totalRows);
     }
   }
+  mscFreeDisk();                                               // the CSV is parsed; free its RAM for the save
   if (mscProgress) mscProgress(imported, totalRows);
-  if (imported > 0 && !vaultCommit(newVault)) { LogRef.println("  CSV: save failed, vault unchanged"); return 0; }
+  if (imported > 0) {
+    String combined;                                           // vault, then the new rows: sort dedups (last wins)
+    {
+      String oldVault = std::move(vaultBlob);                  // (reloaded below if the save fails)
+      String newRows = std::move(newVault);
+      combined.reserve(oldVault.length() + newRows.length() + 1);
+      combined += oldVault;
+      { String drop = std::move(oldVault); }
+      combined += newRows;
+    }
+    if (!vaultCommit(std::move(combined))) {
+      vaultLoad();                                             // put the vault text back from flash
+      LogRef.println("  CSV: save failed, vault unchanged"); return 0;
+    }
+  }
   reportSaveStage("serial log");
   LogRef.printf("  CSV: %d imported, %d skipped\n", imported, mscCsvSkipped);
   reportSaveStage("saved");
@@ -600,18 +850,34 @@ static void parseTotpText(const String &text, String &output) {
 
 // Read the three text files back out of the host-edited image and save the
 // result if it changed. Refuses to replace a vault with nothing.
+// If the text changed, the drive is dropped (to free its RAM for the save)
+// and the caller rebuilds it; if not, it is left alone (hosts like macOS
+// write their own files, which must not cause a remount loop). Order keeps
+// RAM down on a full vault: 2FA first (its backup codes are read from
+// vaultBlob), then vaultBlob is freed before SECRETS.TXT is copied out.
 static bool mscParseVault() {
+  if (mscSigHash(SECRETS_SIG) == mscBuiltHash[0] && mscSigHash(CARDS_SIG) == mscBuiltHash[1]
+      && mscSigHash(TOTP_SIG) == mscBuiltHash[2]) { LogRef.println("  edit: unchanged"); return true; }
+  bool hadEntries = vault.count > 0;
+  uint32_t oldLength = vaultBlob.length();
+  String otherLines = "";                                      // 2FA + cards (small)
+  { String totpText = mscReadSig(TOTP_SIG);    if (totpText.length()) parseTotpText(totpText, otherLines); }
+  { String cardsText = mscReadSig(CARDS_SIG);  if (cardsText.length()) parseCardsText(cardsText, otherLines); }
+  { String drop = std::move(vaultBlob); }                      // vaultCommit compares by vaultBlobHash
   String newVault = "";
-  String secretsText = mscReadSig(SECRETS_SIG);
-  String cardsText = mscReadSig(CARDS_SIG);
-  String totpText = mscReadSig(TOTP_SIG);
-  if (secretsText.length()) parseSecretsText(secretsText, newVault);
-  if (cardsText.length()) parseCardsText(cardsText, newVault);
-  if (totpText.length()) parseTotpText(totpText, newVault);
-  String sorted = sortAllEntries(newVault);
-  if (sorted == vaultBlob) { LogRef.println("  edit: unchanged"); return true; }
-  if (sorted.length() == 0 && vaultBlob.length() > 0) { LogRef.println("  edit: empty - kept vault"); return false; }
-  return vaultCommit(sorted);
+  {
+    String secretsText = mscReadSig(SECRETS_SIG);
+    mscFreeDisk();
+    newVault.reserve(max(oldLength, (uint32_t)secretsText.length()) + otherLines.length() + 1024);
+    newVault += otherLines;
+    { String drop = std::move(otherLines); }
+    if (secretsText.length()) parseSecretsText(secretsText, newVault);
+  }
+  if (newVault.length() == 0 && hadEntries) {
+    LogRef.println("  edit: empty - kept vault"); vaultLoad(); return false;
+  }
+  if (!vaultCommit(std::move(newVault), true)) { vaultLoad(); return false; }
+  return true;
 }
 
 // Commit an edit session: a dropped CSV wins (import), else the edited text
@@ -624,15 +890,39 @@ static bool mscCommitEdit(int *imported) {
 }
 
 // ---- TinyUSB callbacks
+// Requests can span several blocks; a missing sector reads as zeros, and an
+// all-zero write to one is not stored.
 static int32_t mscRead(uint32_t block, void *buffer, uint32_t length) {
-  if (block >= MSC_BLOCKS) return -1;
-  memcpy(buffer, mscDisk[block], length);
+  if (block >= MSC_BLOCKS || block + (length + MSC_BLOCK - 1) / MSC_BLOCK > MSC_BLOCKS) return -1;
+  uint8_t *out = (uint8_t *)buffer;
+  for (uint32_t done = 0; done < length; done += MSC_BLOCK, block++) {
+    uint32_t chunk = min((uint32_t)MSC_BLOCK, length - done);
+    const uint8_t *sector = mscSectors[block];
+    if (sector) memcpy(out + done, sector, chunk);
+    else if (mscVirtualSectors && (int)block >= mscVirtualStart && (int)block < mscVirtualStart + mscVirtualSectors) {
+      uint32_t base = (block - mscVirtualStart) * MSC_BLOCK;
+      for (uint32_t k = 0; k < chunk; k++) out[done + k] = backupFileByte(base + k);
+    }
+    else memset(out + done, 0, chunk);
+  }
   return length;
 }
 static volatile uint32_t mscWrites = 0;
 static int32_t mscWrite(uint32_t block, uint8_t *buffer, uint32_t length) {
-  if (block >= MSC_BLOCKS) return -1;
-  memcpy(mscDisk[block], buffer, length);
+  if (!mscDiskLive) return -1;
+  if (block >= MSC_BLOCKS || block + (length + MSC_BLOCK - 1) / MSC_BLOCK > MSC_BLOCKS) return -1;
+  for (uint32_t done = 0; done < length; done += MSC_BLOCK, block++) {
+    uint32_t chunk = min((uint32_t)MSC_BLOCK, length - done);
+    const uint8_t *data = buffer + done;
+    if (!mscSectors[block]) {
+      bool allZero = true;
+      for (uint32_t k = 0; k < chunk && allZero; k++) allZero = data[k] == 0;
+      if (allZero) continue;
+    }
+    uint8_t *sector = mscSector(block, true);
+    if (!sector) { LogRef.println("  drive: out of RAM for host write"); return -1; }
+    memcpy(sector, data, chunk);
+  }
   mscLastWrite = millis(); mscWrites++;
   return length;
 }
@@ -651,5 +941,15 @@ static void mscBegin() {
 }
 static void mscReenumerate() { if (TinyUSBDevice.mounted()) { TinyUSBDevice.detach(); delay(150); TinyUSBDevice.attach(); } }
 static void mscEnterBuilt() { mscLastWrite = 0; mscEjected = false; mscReady = true; usb_msc.setUnitReady(true); mscReenumerate(); }
-static void mscEnter() { mscBuildImage(); mscEnterBuilt(); }
-static void mscLeave() { mscReady = false; usb_msc.setUnitReady(false); mscReenumerate(); }
+static bool mscEnter() {
+  if (!mscBuildImage()) { mscReady = false; usb_msc.setUnitReady(false); return false; }
+  mscEnterBuilt(); return true;
+}
+static void mscLeave() { mscReady = false; usb_msc.setUnitReady(false); mscReenumerate(); mscFreeDisk(); }
+// After a commit that dropped the drive: rebuild it and remount, so the host
+// sees the saved state.
+static void mscRemountIfDropped() {
+  if (mscDiskLive) return;
+  mscReady = false; usb_msc.setUnitReady(false);
+  if (mscBuildImage()) mscEnterBuilt(); else mscReenumerate();
+}
