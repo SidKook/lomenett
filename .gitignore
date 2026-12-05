@@ -1,0 +1,20 @@
+# KiCad: lock files, per-user view settings, backups, caches
+*.lck
+*.kicad_prl
+*-backups/
+*.bak
+*.bck
+*.kicad_sch-bak
+*-bak
+_autosave-*
+\#auto_saved_files\#
+fp-info-cache
+~*
+
+# KiCad: generated outputs (regenerate from the schematic/PCB)
+*.rpt
+*.net
+*.cmp
+
+# KiCad: plot output
+gerbers/
