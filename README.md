@@ -1,6 +1,17 @@
-# Lomenett firmware
+# Lomenett Open Source Password Manager
 
-For the V3.6/V3.7 boards. UI built on the v0.93 storage model.
+See the Lomenett Demos in action:
+
+<p align="center">
+  <a href="https://www.youtube.com/shorts/f44JkTzSpCg">
+    <img src="https://img.youtube.com/vi/f44JkTzSpCg/hqdefault.jpg" width="300" alt="Unlock demo">
+  </a>
+  <a href="https://www.youtube.com/shorts/KWSQqB6Y2IY">
+    <img src="https://img.youtube.com/vi/KWSQqB6Y2IY/hqdefault.jpg" width="300" alt="Menu demo">
+  </a>
+  <br>
+  <em>Left: Computer Demo · Right: Android Demo</em>
+</p>
 
 ## Layout
 
@@ -8,12 +19,6 @@ For the V3.6/V3.7 boards. UI built on the v0.93 storage model.
 rp2354/lomenett/   RP2354 firmware (Arduino sketch)
 ch32_supervisor/   CH32V003 power supervisor (ch32fun)
 picorvd2/          notes on the probe firmware used to flash the CH32
-prebuilt/
-  lomenett.ino.uf2           RP firmware
-  lomenett_ch32_power.bin    CH32 supervisor (1536 bytes)
-  lomenett_ch32_power.elf    same, for gdb load
-  picorvd_lomenett_gp17.uf2  picorvd with SWIO on GP17
-lomenett_extension/  browser extension (see its README)
 ```
 
 | File in `rp2354/lomenett/` | Purpose |
@@ -96,3 +101,13 @@ Gotchas:
 
 - No CH32 watchdog (if it locks up, unplug USB and battery).
 - Sleep current not measured.
+
+## Links to other Lomenett / NuLenke info
+
+https://hackaday.io/projects/hacker/1835127
+
+https://www.youtube.com/@sidneykukert
+
+https://www.facebook.com/profile.php?id=61589415790852
+
+https://nulenke.com/
