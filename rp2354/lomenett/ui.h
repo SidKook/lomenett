@@ -306,6 +306,7 @@ struct Ui {
   int   pinSlot = 0;
   float pinRoll = 0;               // drum animation for the active digit
   float pinShake = 0;              // 1 -> 0 wrong-PIN shake
+  int   pinTriesLeft = -1;         // PIN guesses left before the chip locks (-1 = don't show)
   char  pinTyped[5] = "";
   bool  pinSubmit = false;         // 4 digits entered; the sketch consumes it
   char  newPin[5] = "";
@@ -756,7 +757,11 @@ static void uiEntryTitle(char *title, int capacity, const char *prefix, int inde
 static const char *pinScreenTitle(const Ui &ui) {
   if (ui.busy) return "CHECKING";
   switch (ui.pinMode) {
-    case PIN_UNLOCK:  return "ENTER PIN";
+    case PIN_UNLOCK:  if (ui.pinTriesLeft >= 0) {             // after a wrong PIN: "9 TRIES" instead
+                        static char triesText[12]; snprintf(triesText, sizeof(triesText), "%d TRIES", ui.pinTriesLeft);
+                        return triesText;
+                      }
+                      return "ENTER PIN";
     case PIN_CURRENT: return "OLD PIN";
     case PIN_BACKUP:  return "PIN=BACKUP";
     case PIN_RESTORE: return "BACKUP PIN";

@@ -181,11 +181,16 @@ static bool deriveKey(const String &pin, const byte *deviceSalt, int deviceSaltL
 
 // New PIN: write /vault.bin (SE050-bound if the chip answers) and set the session key.
 static bool setupPin(const String &pin) {
-  bool seBound = seKekProvision();
-  if (!seBound) Serial.println("SE050: not available - vault will NOT be chip-bound");
+  seForget();                                     // throw away the old vault's key + lock, if the old PIN opened it
   byte salt[SALT_LEN], iv[IV_LEN];
   roscRandomBytes(salt, SALT_LEN); roscRandomBytes(iv, IV_LEN);
   byte deviceSalt[SALT_LEN + 8]; buildDeviceSalt(salt, deviceSalt);
+  seUseSalt(salt);                                // new vault -> new key + lock numbers
+  byte pinHash[16];                               // the lock's password (same hash deriveKey makes)
+  pbkdf2_hmac_sha256((const byte*)pin.c_str(), pin.length(), deviceSalt, sizeof(deviceSalt), PBKDF2_ITERATIONS, pinHash, 16);
+  bool seBound = seKekProvision(pinHash, 16);
+  memset(pinHash, 0, 16);
+  if (!seBound) Serial.println("SE050: not available - vault will NOT be chip-bound");
 
   byte checkKey[16];
   if (!deriveKey(pin, deviceSalt, sizeof(deviceSalt), seBound, PBKDF2_ITERATIONS, checkKey)) return false;
@@ -212,6 +217,7 @@ static bool loginPin(const String &pin) {
   byte salt[SALT_LEN], iv[IV_LEN], markerCipher[32];
   file.read(salt, SALT_LEN); file.read(iv, IV_LEN); file.read(markerCipher, 32); file.close();
   byte deviceSalt[SALT_LEN + 8]; buildDeviceSalt(salt, deviceSalt);
+  seUseSalt(salt);                                // which key + lock belong to this vault
 
   byte checkKey[16], decrypted[32] = {0};
   if (!deriveKey(pin, deviceSalt, sizeof(deviceSalt), seBound, PBKDF2_ITERATIONS, checkKey)) return false;
@@ -225,7 +231,17 @@ static bool loginPin(const String &pin) {
   return ok;
 }
 
-static void lockSession() { memset(sessionKey, 0, 16); sessionKeyReady = false; }
+static void lockSession() { memset(sessionKey, 0, 16); sessionKeyReady = false; memset(seLastPinHash, 0, 16); seLastPinHashValid = false; }
+
+// How many PIN guesses are left before the chip locks the vault forever.
+// -1 = this vault has no chip lock (or the chip didn't answer).
+static int pinTriesLeft() {
+  File file = LittleFS.open("/vault.bin", "r");
+  if (!file) return -1;
+  byte salt[SALT_LEN]; file.read(salt, SALT_LEN); file.close();
+  seUseSalt(salt);
+  return seAttemptsLeft();
+}
 
 static int failCount() {
   File file = LittleFS.open("/fails.bin", "r");

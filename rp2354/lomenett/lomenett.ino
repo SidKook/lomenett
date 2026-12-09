@@ -1060,9 +1060,9 @@ void pinHandle(String typedPin, uint32_t now) {
       }
     }
     if (pinCorrect) {
-      failReset(); vaultLoad(); ui.locked = false; uiHome(ui);
+      failReset(); vaultLoad(); ui.locked = false; ui.pinTriesLeft = -1; uiHome(ui);
       Serial.printf("PIN ok, %d entries, %s\n", vault.count, vaultIsSeBound() ? "SE050-bound" : "LEGACY (not chip-bound)");
-      if (!vaultIsSeBound()) {                                   // one-time migration onto the SE050
+      if (!vaultIsSeBound() || !seLastPinHashValid) {            // one-time move onto the SE050 (and its 10-try lock)
         String keep = vaultBlob;
         if (setupPin(typedPin) && vaultIsSeBound()) { vaultCommit(std::move(keep)); Serial.println("vault migrated: now SE050-bound"); }
         else Serial.println("migration skipped: SE050 not answering");
@@ -1070,8 +1070,15 @@ void pinHandle(String typedPin, uint32_t now) {
     } else {
       failIncrement(); ui.pinShake = 1;
       int failures = failCount();
-      Serial.printf("wrong PIN (%d)\n", failures);
+      int triesLeft = pinTriesLeft();                            // ask the chip: it did the counting
+      ui.pinTriesLeft = triesLeft >= 0 ? triesLeft : max(0, SE_MAX_ATTEMPTS - failures);   // no answer: our own count
+      Serial.printf("wrong PIN (%d), %d tries left\n", failures, ui.pinTriesLeft);
       if (failures >= 3) pinPenaltyUntil = now + 5000;
+      if (triesLeft == 0) {                                      // chip lock used up: the vault can never open again
+        LittleFS.remove("/vault.bin"); LittleFS.remove("/lock.bin"); failReset(); vaultForget();
+        ui.pinMode = PIN_NEW; ui.pinTriesLeft = -1; pinPenaltyUntil = 0;
+        Serial.println("10 wrong PINs: SE050 locked, vault wiped - set a new PIN");
+      }
     }
   } else if (ui.pinMode == PIN_CURRENT) {
     redrawWhileBusy(now);
@@ -1613,8 +1620,9 @@ void runCommand(char *line) {
   }
   else if (IS("setest"))   cmdSeTest();
   else if (IS("sestat")) {
-    Serial.printf("KEK object in SE050: %s   vault: %s\n", seKekExists() ? "present" : "absent",
-                  !vaultExists() ? "none" : vaultIsSeBound() ? "SE050-bound" : "legacy");
+    int triesLeft = pinTriesLeft();
+    Serial.printf("old KEK: %s   vault: %s   lock: %s (%d tries left)\n", seExists(SE_KEK_ID) ? "present" : "absent",
+                  !vaultExists() ? "none" : vaultIsSeBound() ? "SE050-bound" : "legacy", triesLeft >= 0 ? "on" : "off", triesLeft);
   }
   else if (IS("ui"))       { carouselUiEnabled = strcmp(arg, "off") != 0; Serial.printf("ui %s (%.0f fps)\n", carouselUiEnabled ? "on" : "off", ui.fps); }
   else if (IS("pins"))     cmdPins();
@@ -1979,7 +1987,7 @@ void handleLateUiActions() {
   }
   if (ui.pendingAction == ACT_RESET) {
     LittleFS.remove("/vault.bin"); LittleFS.remove("/lock.bin");
-    failReset(); lockSession(); vaultForget(); seKekDelete();
+    seForget(); failReset(); lockSession(); vaultForget();
     ui.locked = true; ui.navDepth = 0; ui.screen = UI_PIN; ui.pinMode = PIN_NEW; ui.pinSlot = 0;
     Serial.println("factory reset: vault wiped, set a new PIN");
   }
@@ -2010,6 +2018,8 @@ void runCarouselUi(uint32_t now) {
       ui.introStartedAt = millis(); ui.screen = UI_PIN;
       ui.pinMode = vaultExists() ? PIN_UNLOCK : PIN_NEW;
       ui.pinSlot = 0; ui.locked = true;
+      int triesLeft = pinTriesLeft();                            // wrong PINs before a reboot still show
+      if (triesLeft >= 0 && triesLeft < SE_MAX_ATTEMPTS) ui.pinTriesLeft = triesLeft;
     }
     return;
   }
