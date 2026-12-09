@@ -536,6 +536,65 @@ static void test_no_sleep_when_held_at_power_on(void)
     check("and still off", power_on_count == 0);
 }
 
+// ------------------------------------------------ wake report (boot ack)
+
+// Five presses, then time the mirror line's boot ack the way the RP does.
+// Returns the ack length in ms, or -1 if the handshake never finished.
+static int power_on_and_time_ack(void)
+{
+    for (int i = 0; i < 5; i++) press();
+    int ack_ms = 0;
+    for (int t = 0; t < 5000 && sup.state != SUP_ON; t += SUP_TICK_MS) {
+        run_for(SUP_TICK_MS);
+        if (sup.out.mirror_line) ack_ms += SUP_TICK_MS;
+    }
+    return sup.state == SUP_ON ? ack_ms : -1;
+}
+
+static int ack_says(int ack_ms, int wakes)
+{
+    int expected = SUP_WAKE_REPORT_BASE_MS + SUP_WAKE_REPORT_MS_PER_WAKE * wakes;
+    return ack_ms >= expected - SUP_TICK_MS && ack_ms <= expected + SUP_TICK_MS;
+}
+
+static void test_wake_report(void)
+{
+    begin_sleep_test("wake report: slept, woken by the first power-on press", 0, 0);
+    idle_past_boot_grace();
+    check("asleep", chip_asleep);
+    int ack = power_on_and_time_ack();
+    check("boot ack reports 1 wake", ack_says(ack, 1));
+
+    for (int i = 0; i < 5; i++) press();          // power off
+    run_for(3000);
+    check("back in standby", chip_asleep);
+    press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200);   // two stray taps while off
+    press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200);
+    check("asleep again after the taps", chip_asleep);
+    ack = power_on_and_time_ack();
+    check("next boot reports 3 (count restarted)", ack_says(ack, 3));
+
+    begin_sleep_test("wake report: never slept (held at power-on)", 0, 1);
+    idle_past_boot_grace();
+    check("awake", !chip_asleep);
+    ack = power_on_and_time_ack();
+    check("boot ack reports 0 wakes", ack_says(ack, 0));
+
+    begin_sleep_test("wake report: capped at the maximum", 0, 0);
+    idle_past_boot_grace();
+    for (int i = 0; i < SUP_WAKE_REPORT_MAX + 20; i++) { press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200); }
+    ack = power_on_and_time_ack();
+    check("reports the cap, handshake still completes", ack_says(ack, SUP_WAKE_REPORT_MAX));
+
+    begin_test("wake report: RP reboot ack stays short", 1);
+    run_for(1000);
+    rp_model_enabled = 0; manual_ready_line = 0; run_for(200);
+    manual_ready_line = 1; run_for(50); manual_ready_line = 0;
+    int reboot_ack = 0;
+    for (int t = 0; t < 1000; t += SUP_TICK_MS) { run_for(SUP_TICK_MS); if (sup.out.mirror_line) reboot_ack += SUP_TICK_MS; }
+    check("lone edge while ON: plain 100 ms ack", reboot_ack >= SUP_ACK_PULSE_MS - SUP_TICK_MS && reboot_ack <= SUP_ACK_PULSE_MS + SUP_TICK_MS);
+}
+
 // ------------------------------------------- "never stuck off" tests
 
 // The hardware race: a press landing as the chip enters standby can be
@@ -728,6 +787,7 @@ int main(int argc, char **argv)
     test_shutdown_then_sleep();
     test_no_sleep_when_bridged();
     test_no_sleep_when_held_at_power_on();
+    test_wake_report();
     test_lost_wake_press();
     test_pc1_high_at_power_cut();
     test_pc4_slow_to_fall();

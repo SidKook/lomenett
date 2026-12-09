@@ -18,6 +18,15 @@
 #define SUP_BOOT_GRACE_MS          10000   // no sleep this soon after reset (debug window)
 #define SUP_BRIDGE_DETECT_TICKS        5   // same RT_EN reading this many loops = decided
 
+// Wake report: the boot ack (VBAT up) is stretched to say how many times the
+// chip woke from standby since the last power-on. The RP times it.
+//   ack = SUP_WAKE_REPORT_BASE_MS + SUP_WAKE_REPORT_MS_PER_WAKE * wakes
+// Base 150 (not 100) so the RP can tell this firmware from an older one.
+// 1 = it slept and the first power-on press woke it. 0 = it never slept.
+#define SUP_WAKE_REPORT_BASE_MS      150
+#define SUP_WAKE_REPORT_MS_PER_WAKE   20
+#define SUP_WAKE_REPORT_MAX          100   // reported as "100 or more"
+
 typedef enum {
     SUP_OFF,             // rails down, watching for the power-on gesture
     SUP_WAIT_OLED,       // 3V3 up, waiting for the RP's "OLED ready" edge
@@ -52,6 +61,7 @@ typedef struct {
     uint32_t last_gesture_press_at;
     uint8_t  gesture_press_count;
     uint8_t  ack_pulse_active;
+    uint32_t ack_pulse_ms;            // length of the current ack pulse
     uint8_t  vbat_ack_sent;
     uint8_t  ready_edge_pending;      // one ready edge seen while ON, waiting for a second
     uint32_t ready_edge_at;
@@ -61,6 +71,8 @@ typedef struct {
     uint8_t  sleep_disabled;          // button held at power-on: stay flashable
     uint8_t  enable_read_high_ticks;  // PC4 read high this many loops in a row (rail off)
     uint8_t  enable_read_low_ticks;   // ... read low
+
+    uint8_t  standby_wakes;           // wakes from standby since the last boot ack (saturates)
 } supervisor_t;
 
 // start_on: 3V3 is already live (RT_EN bridged on the bench), skip the gesture.
@@ -86,10 +98,18 @@ static void supervisor_enter_state(supervisor_t *sup, supervisor_state_t new_sta
     sup->state_entered_at = now;
 }
 
-static void supervisor_start_ack_pulse(supervisor_t *sup, uint32_t now)
+static void supervisor_start_ack_pulse(supervisor_t *sup, uint32_t now, uint32_t length_ms)
 {
     sup->ack_pulse_active = 1;
     sup->ack_pulse_started_at = now;
+    sup->ack_pulse_ms = length_ms;
+}
+
+// Boot ack length for the wake report (see SUP_WAKE_REPORT_BASE_MS).
+static uint32_t supervisor_wake_report_ms(uint8_t wakes)
+{
+    if (wakes > SUP_WAKE_REPORT_MAX) wakes = SUP_WAKE_REPORT_MAX;
+    return SUP_WAKE_REPORT_BASE_MS + (uint32_t)SUP_WAKE_REPORT_MS_PER_WAKE * wakes;
 }
 
 static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
@@ -118,7 +138,7 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
     uint8_t ready_rising_edge = (in->ready_line_high && !sup->ready_line_previous);
     sup->ready_line_previous = in->ready_line_high;
 
-    if (sup->ack_pulse_active && (now - sup->ack_pulse_started_at) >= SUP_ACK_PULSE_MS)
+    if (sup->ack_pulse_active && (now - sup->ack_pulse_started_at) >= sup->ack_pulse_ms)
         sup->ack_pulse_active = 0;
 
     // Failsafe: long hold forces power off even if the RP is hung.
@@ -158,7 +178,8 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
     case SUP_VBAT_ACK:
         if (!sup->vbat_ack_sent) {
             if ((now - sup->state_entered_at) >= SUP_VBAT_SETTLE_MS) {
-                supervisor_start_ack_pulse(sup, now);
+                supervisor_start_ack_pulse(sup, now, supervisor_wake_report_ms(sup->standby_wakes));
+                sup->standby_wakes = 0;                // reported: count afresh for the next off period
                 sup->vbat_ack_sent = 1;
             }
         } else if (!sup->ack_pulse_active) {
@@ -178,7 +199,7 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
             }
         } else if (sup->ready_edge_pending && (now - sup->ready_edge_at) > SUP_SHUTDOWN_DOUBLE_EDGE_MS) {
             sup->ready_edge_pending = 0;               // lone edge: RP rebooted, ack it
-            supervisor_start_ack_pulse(sup, now);
+            supervisor_start_ack_pulse(sup, now, SUP_ACK_PULSE_MS);
         }
         break;
 
@@ -257,6 +278,7 @@ static void supervisor_woke_from_sleep(supervisor_t *sup, uint32_t now)
     sup->button_pressed_at = now;
     sup->gesture_press_count = 1;
     sup->last_gesture_press_at = now;
+    if (sup->standby_wakes < 255) sup->standby_wakes++;
 }
 
 #endif // SUPERVISOR_H

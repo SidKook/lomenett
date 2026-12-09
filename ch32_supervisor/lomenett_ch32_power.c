@@ -15,6 +15,10 @@
 // Standby (wakes on button) kills SWIO, so it is skipped when bridged, in the
 // first 10 s after reset, if the button was held at power-on, or when not idle.
 //
+// Wake report: the boot ack is 150 ms + 20 ms per wake from standby since the
+// last power-on (supervisor.h, SUP_WAKE_REPORT_*). The RP times it and shows
+// "CH32 woke N times". 0 = never slept, 1 = slept until the power-on press.
+//
 // READY: the RP always drives GP18 (low = idle, high = signal). The GP18-PC1
 // link on this board is weak (high resistance): it can't beat our 45k pull,
 // but it does drive a floating input (bench tests: LINK_TEST, ECHO_FLOAT_TEST).
@@ -30,6 +34,8 @@
 // Diagnostic builds (define one at the top to build it; never ship them):
 //   LINK_TEST        CH32 drives PC1 low / releases every 500 ms, MIRROR blinks in step (RP: linktest)
 //   ECHO_FLOAT_TEST  MIRROR copies PC1 read as a floating input (RP: readytest)
+//   SLEEP_TEST       the wake press does NOT count, so power-on takes 6 presses
+//                    if the CH32 really slept, 5 if it never went to standby
 
 #include "ch32fun.h"
 #include "supervisor.h"
@@ -44,6 +50,21 @@ int main(void)
 {
     SystemInit();
     funGpioInitAll();
+
+    // Pins this firmware doesn't use. Reset leaves them as floating digital
+    // inputs, which leak in standby (an input drifting mid-rail conducts).
+    // Set once here: nothing reconfigures them and GPIO config holds in standby.
+    //   PC0  BAT_REF: battery divider (~VBAT/2) shared with RP GP26. A pull
+    //        would skew the RP's battery reading, so analog (input buffer off).
+    //   PC3 (M2_EN), PC5 (M1_EN), PC6, PC7, PD0, PD2..PD6: not connected on
+    //        the board, so pull-down.
+    //   PD1 (SWIO) and PD7 (NRST, tied to TOUT) are left alone.
+    funPinMode(PC0, GPIO_CFGLR_IN_ANALOG);
+    static const uint8_t unused_pins[] = { PC3, PC5, PC6, PC7, PD0, PD2, PD3, PD4, PD5, PD6 };
+    for (uint8_t i = 0; i < sizeof(unused_pins); i++) {
+        funPinMode(unused_pins[i], GPIO_CFGLR_IN_PUPD);
+        funDigitalWrite(unused_pins[i], FUN_LOW);    // ODR low = pull-down
+    }
 
     funPinMode(PIN_BUTTON, GPIO_CFGLR_IN_PUPD);
     funDigitalWrite(PIN_BUTTON, FUN_HIGH);           // pull-up
@@ -158,6 +179,9 @@ int main(void)
             PFIC->SCTLR &= ~(1 << 2);
             SystemInit();
             supervisor_woke_from_sleep(&supervisor, now_ms);
+#if defined(SLEEP_TEST)
+            supervisor.gesture_press_count = 0;      // wake press doesn't count: 6 presses = it slept
+#endif
             continue;
         }
 
