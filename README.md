@@ -9,8 +9,11 @@ See the Lomenett Demos in action:
   <a href="https://www.youtube.com/shorts/KWSQqB6Y2IY">
     <img src="https://img.youtube.com/vi/KWSQqB6Y2IY/hqdefault.jpg" width="300" alt="Menu demo">
   </a>
+  <a href="https://www.youtube.com/shorts/9tvC-4QE4cs">
+    <img src="https://img.youtube.com/vi/9tvC-4QE4cs/hqdefault.jpg" width="300" alt="Menu demo">
+  </a>
   <br>
-  <em>Left: Computer Demo · Right: Android Demo</em>
+  <em>Left: Computer Demo · Right: Android Demo · Bottom: Google PW Export/Import</em>
 </p>
 
 ## Layout
@@ -29,7 +32,7 @@ picorvd2/          notes on the probe firmware used to flash the CH32
 | secure.h, vault.h | LittleFS + AES-128-CBC storage, entry parsing |
 | se050.h | SE050 key binding and random numbers |
 | msc.h | USB drive mode: edit, CSV import, backup/restore |
-| backup.h, decrypt.h | backup file format, unlock animation |
+| backup.h, words.h, decrypt.h | backup file format + 5-word phrase list, unlock animation |
 | totp.h | 2FA codes and clock |
 | splash.h, logo.h, flip.h | boot animation, rotation transitions |
 | lomenett_logic.h | wheel decoder, five-press gesture, battery gauge, orientation (hardware-free, tested by `sim/`) |

@@ -4,7 +4,7 @@
 // HMAC-SHA256 inside the chip, so a flash dump or cloned board is useless.
 // APDU encodings from NXP Plug&Trust (se05x_APDU_impl.h / se05x_enums.h).
 //
-// THE 10-TRY LOCK (ELI5): the chip also holds a "lock" (a UserID object) whose
+// THE 10-TRY LOCK: the chip also holds a "lock" (a UserID object) whose
 // password is your PIN hash. The vault key only works for someone who opened
 // the lock first. The chip itself counts wrong passwords, and after 10 in a row
 // the lock is glued shut forever, so the vault key can never be used again.
@@ -156,16 +156,25 @@ static int seAttemptsLeft() {
 
 // Throw away the current vault's key + lock (needs the PIN to have opened it since boot).
 // Without that, they just stay on the chip, unused: new vaults pick new numbers.
-static void seForget() {
-  if (seLastPinHashValid && seOpen() && seLogin(seLastPinHash, 16)) { seDelete(seKekId); seDelete(seKekId + 1); }
+// Delete one vault's key + lock, given the PIN hash that opens its lock.
+static void seDropVault(uint32_t kekId, const uint8_t *pinHash) {
+  uint32_t current = seKekId; seKekId = kekId;                      // seLogin() logs in to seKekId's lock
+  if (seOpen() && seLogin(pinHash, 16)) { seDelete(kekId); seDelete(kekId + 1); }
   seOpen();                                                         // log out
+  seKekId = current;
+}
+
+static void seForget() {
+  if (seLastPinHashValid) seDropVault(seKekId, seLastPinHash); else seOpen();
   memset(seLastPinHash, 0, 16); seLastPinHashValid = false;
 }
 
 // Create a fresh lock (password = pinHash, 10 tries) and a fresh KEK (chip TRNG
 // XOR RP ROSC) that only works for someone logged in to that lock.
 static bool seKekProvision(const uint8_t *pinHash, int pinHashLength) {
-  if (seExists(SE_KEK_ID) && !seDelete(SE_KEK_ID)) return false;  // old lock-less key from earlier firmware
+  // (The old lock-less SE_KEK_ID key is not deleted here: the old vault may
+  // still need it. setupPin's caller drops it once the new vault is saved.)
+  if (!seOpen()) return false;                                     // chip not answering
   uint8_t lockData[48]; int lockLength = 0; uint8_t lockResponse[8]; uint16_t lockStatus;
   uint8_t maxAttempts[2] = { 0, SE_MAX_ATTEMPTS };
   lockLength += tlvPutPolicy(lockData + lockLength, seKekId + 1, 0x00040000u);   // only the lock's own login may delete it

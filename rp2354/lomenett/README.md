@@ -13,7 +13,7 @@ zero     reset wheel               buttons  select press count
 scan     I2C scan                  oled hi  write to the display
 screen   toggle status screen      led on   onboard LED
 battery  voltage and source        test     check every peripheral
-time     set clock (2FA)           totp     list 2FA codes
+time     set clock (2FA)
 off      power down
 ```
 
@@ -49,7 +49,6 @@ Tests: `cd sim && make && ./sim` (wheel, gesture, gauge, orientation); `sim/buil
 
 Adding codes:
 - EDIT mode `2FA.TXT`: `Label <TAB> Secret [<TAB> Digits <TAB> Period <TAB> Flags <TAB> Backup1..5]`. Secret = the text key under the QR code (spaces/lower case fine) or a whole `otpauth://totp/...` link. Stored secrets and backups show as `********`: leave them to keep, clear a backup column once used, delete the line to remove. Flag `E` = press Enter after.
-- Console: `totp add <name> <secret | otpauth:// link>`.
 
 A 2FA entry can share a label with a password entry. Backups include 2FA secrets.
 

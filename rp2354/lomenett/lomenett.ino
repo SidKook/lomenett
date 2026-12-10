@@ -518,7 +518,6 @@ void cmdHelp() {
   Serial.println("  pins          check SDA/SCL at the pin level");
   Serial.println("  oled <text>   write a line to the display");
   Serial.println("  screen        toggle the live status screen");
-  Serial.println("  bridge on|off stream the OLED to the PC viewer (sim/bridge); bare: status");
   Serial.println("  led on|off    onboard LED (also lights on either button)");
   Serial.println("  enc           stream encoder A/B/switch changes for 8 s");
   Serial.println("  orient        what the accelerometer thinks is down");
@@ -527,8 +526,6 @@ void cmdHelp() {
   Serial.println("  battery       battery voltage and charger mux state");
   Serial.println("  time [unix]   set the clock for 2FA codes (date +%s); bare: show it");
   Serial.println("  site <host> [both|user|pw]  offer the logins for a website (browser extension); site off: close");
-  Serial.println("  totp          list 2FA entries with their current codes");
-  Serial.println("  totp add <name> <base32 secret | otpauth:// link>");
   Serial.println("  test          check every peripheral");
   Serial.println("  off           power the board down");
   Serial.println();
@@ -1064,8 +1061,9 @@ void pinHandle(String typedPin, uint32_t now) {
       Serial.printf("PIN ok, %d entries, %s\n", vault.count, vaultIsSeBound() ? "SE050-bound" : "LEGACY (not chip-bound)");
       if (!vaultIsSeBound() || !seLastPinHashValid) {            // one-time move onto the SE050 (and its 10-try lock)
         String keep = vaultBlob;
-        if (setupPin(typedPin) && vaultIsSeBound()) { vaultCommit(std::move(keep)); Serial.println("vault migrated: now SE050-bound"); }
-        else Serial.println("migration skipped: SE050 not answering");
+        if (!setupPin(typedPin)) Serial.println("migration skipped: SE050 not answering");
+        else if (vaultCommit(std::move(keep))) { pinChangeKeep(); Serial.println("vault migrated: now SE050-bound"); }
+        else { pinChangeUndo(); Serial.println("migration skipped: save failed"); }
       }
     } else {
       failIncrement(); ui.pinShake = 1;
@@ -1083,16 +1081,10 @@ void pinHandle(String typedPin, uint32_t now) {
   } else if (ui.pinMode == PIN_CURRENT) {
     redrawWhileBusy(now);
     if (loginPin(typedPin)) ui.pinMode = PIN_NEW; else ui.pinShake = 1;
-  } else if (ui.pinMode == PIN_BACKUP) {                         // confirm identity, then export
+  } else if (ui.pinMode == PIN_BACKUP) {                         // confirm identity, then show a new 5-word phrase
     if (loginPin(typedPin)) {
-      if (makeBackup(typedPin)) {
-        mscMode = MSC_MODE_BACKUP;
-        uiBackOne(ui); uiGo(ui, UI_EDITMODE);
-        ui.haveBackup = true; prefsSave();
-        Serial.println("backup: export drive up");
-      } else {
-        ui.pinShake = 1; Serial.println("backup: out of RAM");
-      }
+      makePhrase(ui.phrase); ui.phraseStep = 0;
+      uiBackOne(ui); uiGo(ui, UI_PHRASE);                         // the backup is made once the user proves they wrote it down
     } else {
       ui.pinShake = 1;
     }
@@ -1101,17 +1093,31 @@ void pinHandle(String typedPin, uint32_t now) {
       vaultLoad(); ui.locked = false; ui.pinMode = PIN_UNLOCK;
       uiHome(ui); uiToast(ui, "RESTORED", now + 1200, UI_HOME);
       Serial.printf("restore ok, %d entries\n", vault.count);
-    } else {
+    } else if (mscBackup.cipher) {                               // wrong PIN: the file is still here, try again
       ui.pinShake = 1; Serial.println("restore: wrong PIN or bad file");
+    } else {                                                     // chip or flash failed after decrypting: old vault kept
+      ui.pinMode = PIN_UNLOCK; uiHome(ui); uiToast(ui, restoreError, now + 2000, UI_HOME);
+      Serial.printf("restore failed: %s\n", restoreError);
     }
   } else if (ui.pinMode == PIN_NEW) {
     strcpy(ui.newPin, typedPin.c_str()); ui.pinMode = PIN_CONFIRM;
   } else {                                                       // PIN_CONFIRM
     if (typedPin != String(ui.newPin)) { ui.pinShake = 1; ui.pinMode = PIN_NEW; return; }
     redrawWhileBusy(now);
-    String keep = vaultBlob;                                     // re-encrypt under the new key
-    setupPin(typedPin); vaultCommit(std::move(keep)); failReset();
     bool firstBoot = ui.navDepth == 0;
+    String keep = vaultBlob;                                     // re-encrypt under the new key
+    const char *error = nullptr;
+    if (!setupPin(typedPin)) error = "CHIP ERROR";               // SE050 not answering: never save an unprotected vault
+    else if (!vaultCommit(std::move(keep))) { pinChangeUndo(); error = "SAVE FAILED"; }
+    else pinChangeKeep();
+    if (error) {                                                 // nothing changed: the old PIN (or no PIN) still holds
+      Serial.printf("PIN not set: %s\n", error);
+      ui.pinMode = PIN_NEW; ui.pinSlot = 0;
+      if (firstBoot) uiToast(ui, error, now + 2000, UI_PIN);     // fresh device: stay here until the chip answers
+      else { ui.pinMode = PIN_UNLOCK; uiBackOne(ui); uiToast(ui, error, now + 2000, ui.screen); }
+      return;
+    }
+    failReset();
     ui.locked = false; ui.pinMode = PIN_UNLOCK;
     if (firstBoot) { uiHome(ui); uiToast(ui, "PIN SET", now + 900, UI_HOME); }
     else { uiBackOne(ui); uiToast(ui, "PIN SET", now + 900, ui.screen); }
@@ -1434,43 +1440,6 @@ void cmdTime(const char *arg) {
   else Serial.println("clock not set");
 }
 
-void cmdTotp(const char *arg) {
-  if (ui.locked) { Serial.println("locked"); return; }
-  if (!strncmp(arg, "add ", 4)) {                     // totp add <name> <secret | otpauth://...>
-    const char *nameStart = arg + 4;
-    while (*nameStart == ' ') nameStart++;
-    const char *nameEnd = strchr(nameStart, ' ');
-    if (!nameEnd) { Serial.println("usage: totp add <name> <base32 secret | otpauth:// link>"); return; }
-    char name[VAULT_NAME_LEN + 1];
-    int nameLength = nameEnd - nameStart;
-    if (nameLength > VAULT_NAME_LEN) nameLength = VAULT_NAME_LEN;
-    memcpy(name, nameStart, nameLength); name[nameLength] = 0;
-    const char *secret = nameEnd;
-    while (*secret == ' ') secret++;
-    String linkLabel, linkSecret; int digits = 6, period = 30;
-    bool added;
-    if (strncmp(secret, "otpauth://", 10)) added = vaultAddTotp(name, secret);
-    else added = totpParseUri(String(secret), linkLabel, linkSecret, digits, period) && vaultAddTotp(name, linkSecret.c_str(), digits, period);
-    Serial.println(added ? "added" : "bad secret (base32, or an otpauth://totp link with SHA1)");
-    return;
-  }
-  int totpCount = 0;
-  for (int i = 0; i < vault.count; i++) {
-    VaultEntry &entry = vault.entries[i];
-    if (entry.kind != KIND_TOTP) continue;
-    totpCount++;
-    int period = totpPeriod(entry.cvv);
-    char code[10] = "------";
-    if (totpClockValid()) totpCode(entry.secret, totpDigits(entry.expiry), period, totpClockNow(), code);
-    Serial.printf("  %2d  %-23s  %s", i, entry.name, code);
-    if (totpClockValid()) Serial.printf("  (%d s left)", totpSecondsLeft(period));
-    if (entry.backupCodeCount) Serial.printf("  +%d backup code%s", entry.backupCodeCount, entry.backupCodeCount > 1 ? "s" : "");
-    Serial.println();
-  }
-  if (!totpCount) Serial.println("no 2FA entries (add one: totp add <name> <secret>, or 2FA.TXT in EDIT)");
-  else if (!totpClockValid()) Serial.println("clock not set: time <unix>");
-}
-
 // "site <host> [both|user|pw]" from the browser extension: offer LOG IN for
 // that site. Only the match count is sent back; nothing is typed until clicked.
 void cmdSite(char *arg) {
@@ -1491,44 +1460,6 @@ void cmdSite(char *arg) {
 }
 
 // "add <name> [user] <password>"
-void cmdAdd(char *arg) {
-  char *second = strchr(arg, ' ');
-  if (!second) { Serial.println("usage: add <name> [user] <password>"); return; }
-  *second++ = 0;
-  while (*second == ' ') second++;
-  char *third = strchr(second, ' ');
-  if (third) {                                     // name user password
-    *third++ = 0;
-    while (*third == ' ') third++;
-    Serial.println(vaultAdd(arg, third, second) ? "added" : "vault full or bad input");
-  } else {                                         // name password
-    Serial.println(vaultAdd(arg, second) ? "added" : "vault full or bad input");
-  }
-}
-
-void cmdList() {
-  Serial.printf("%d entries\n", vault.count);
-  for (int i = 0; i < vault.count; i++) {
-    VaultEntry &entry = vault.entries[i];
-    if (entry.kind == KIND_TOTP)
-      Serial.printf("  %2d  %-23s  2FA %s digits / %s s\n", i, entry.name, entry.expiry, entry.cvv);
-    else
-      Serial.printf("  %2d  %-23s  %-31s  %d chars%s%s\n", i, entry.name, entry.username, (int)strlen(entry.secret),
-                    entry.tabCount ? " +tabs" : "", entry.kind ? " (card)" : "");
-  }
-}
-
-void cmdSeTest() {
-  Serial.printf("open: %s\n", seOpen() ? "ok" : "FAIL");
-  uint8_t data[8]; int dataLength = tlvPutU32(data, SE_TAG_1, SE_KEK_ID);
-  uint8_t response[64]; uint16_t statusWord;
-  int length = seCmd(0x04, 0x00, 0x27, data, dataLength, true, response, sizeof(response), &statusWord);
-  Serial.printf("exists: SW %04X rn %d: ", statusWord, length); hexdump(response, length > 0 ? length : 0);
-  uint8_t randomRequest[4] = { SE_TAG_1, 0x02, 0x00, 0x08 };
-  length = seCmd(0x04, 0x00, 0x49, randomRequest, 4, true, response, sizeof(response), &statusWord);
-  Serial.printf("random: SW %04X rn %d: ", statusWord, length); hexdump(response, length > 0 ? length : 0);
-}
-
 // Print A/B/switch whenever any changes (runs 20 s).
 void cmdEncoder() {
   Serial.println("A B SW  (8 s, turn the wheel / hold between clicks)");
@@ -1565,7 +1496,6 @@ void runCommand(char *line) {
   else if (IS("status"))   cmdStatus();
   else if (IS("scan"))     cmdScan();
   else if (IS("se050"))    cmdSe050(arg);
-  else if (IS("apdu"))     cmdApdu(arg);
   else if (IS("ver"))      cmdVer();
 #if REMOTE_PANEL
   else if (IS("rc"))       rcCommand(arg);
@@ -1584,25 +1514,11 @@ void runCommand(char *line) {
     Serial.printf("wheelflip mask = %d (bit r = invert in rotation r)\n", wheelFlipMask);
   }
   else if (IS("splash"))   { splash.startedAt = millis(); splash.done = false; }
-  else if (IS("add"))      cmdAdd(arg);
-  else if (IS("list"))     cmdList();
-  else if (IS("del"))      Serial.println(vaultDel(atoi(arg)) ? "deleted" : "no such entry");
-  else if (IS("type")) {
-    int index = atoi(arg);
-    if (index >= vault.count) Serial.println("no such entry");
-    else if (vault.entries[index].kind == KIND_TOTP) typeTotp(index);
-    else typeStart(vault.entries[index].secret);
-  }
   else if (IS("time"))     cmdTime(arg);
   else if (IS("site"))     cmdSite(arg);
-  else if (IS("totp"))     cmdTotp(arg);
   else if (IS("edit")) {
     if (ui.locked) Serial.println("locked");
     else ui.screen = strcmp(arg, "off") ? UI_EDITMODE : UI_HOME;
-  }
-  else if (IS("unlock")) {
-    if (strlen(arg) == 4 && vaultExists()) { ui.pinMode = PIN_UNLOCK; pinHandle(String(arg), millis()); }
-    else Serial.println("usage: unlock NNNN");
   }
   else if (IS("setpin")) {
     if (strlen(arg) == 4 && !vaultExists()) { ui.pinMode = PIN_CONFIRM; strcpy(ui.newPin, arg); pinHandle(String(arg), millis()); }
@@ -1618,7 +1534,6 @@ void runCommand(char *line) {
     Dir directory = LittleFS.openDir("/");
     while (directory.next()) Serial.printf("  %s  %d bytes\n", directory.fileName().c_str(), (int)directory.fileSize());
   }
-  else if (IS("setest"))   cmdSeTest();
   else if (IS("sestat")) {
     int triesLeft = pinTriesLeft();
     Serial.printf("old KEK: %s   vault: %s   lock: %s (%d tries left)\n", seExists(SE_KEK_ID) ? "present" : "absent",
@@ -1643,7 +1558,6 @@ void runCommand(char *line) {
   else if (IS("zero"))     { wheelDetents = 0; wheelQuarterSteps = 0; Serial.println("wheel zeroed"); }
   else if (IS("buttons"))  Serial.printf("select pressed %u times\n", selectPressCount);
   else if (IS("oled"))     { oledLines(arg); Serial.println("shown"); }
-  else if (IS("bridge"))   { if (*arg) bridgeSet(!strcmp(arg, "on")); else bridgeStatus(); }
   else if (IS("screen")) {
     statusScreenEnabled = !statusScreenEnabled;
     Serial.println(statusScreenEnabled ? "live screen on" : "live screen off");
@@ -1847,6 +1761,21 @@ void handleUiActions(uint32_t now) {
   }
 }
 
+// Try ui.phrase on the dropped backup (slow: ~4 s).
+void phraseRestore(uint32_t now) {
+  redrawWhileBusy(now);
+  if (restoreBackup(String(ui.phrase))) {                        // entries join this vault under the PIN you already have
+    memset(ui.phrase, 0, sizeof(ui.phrase));
+    vaultLoad(); uiHome(ui); uiToast(ui, "RESTORED", now + 1200, UI_HOME);
+    Serial.printf("restore ok, %d entries\n", vault.count);
+  } else if (mscBackup.cipher) {                                 // typed words stay on screen so a typo can be fixed
+    uiToast(ui, "WRONG PHRASE", now + 1500, UI_PHRASEIN); Serial.println("restore: wrong phrase or bad file");
+  } else {                                                       // decrypted but not saved: old vault kept
+    memset(ui.phrase, 0, sizeof(ui.phrase));
+    uiHome(ui); uiToast(ui, restoreError, now + 2000, UI_HOME); Serial.printf("restore failed: %s\n", restoreError);
+  }
+}
+
 void handleUiActionsAfterFrame(uint32_t now) {
   if (ui.pendingAction == ACT_NEWPW) {
     ui.pendingAction = -1;
@@ -1902,6 +1831,21 @@ void handleUiActionsAfterFrame(uint32_t now) {
     }
   }
   if (ui.pendingAction == ACT_RESTORE) { ui.pendingAction = -1; mscMode = MSC_MODE_RESTORE; }   // next mscEnter builds an empty drive
+  if (ui.pendingAction == ACT_BACKUP) {                          // phrase checked: lock the vault with it (slow), then show the drive
+    ui.pendingAction = -1;
+    redrawWhileBusy(now);
+    bool made = makeBackup(ui.phrase);
+    memset(ui.phrase, 0, sizeof(ui.phrase));                     // the device never keeps the phrase
+    uiBackOne(ui);                                               // leave the phrase screens
+    if (made) {
+      mscMode = MSC_MODE_BACKUP; uiGo(ui, UI_EDITMODE);
+      ui.haveBackup = true; prefsSave();
+      Serial.println("backup: export drive up");
+    } else {
+      uiToast(ui, "NO RAM", now + 1200, ui.screen); Serial.println("backup: out of RAM");
+    }
+  }
+  if (ui.pendingAction == ACT_PHRASERESTORE) { ui.pendingAction = -1; phraseRestore(now); }   // phrase typed on the device
   if (ui.pendingAction >= ACT_CARDNUM && ui.pendingAction <= ACT_CARDCVV && ui.cardIndex >= 0 && ui.cardIndex < vault.count) {
     int action = ui.pendingAction; ui.pendingAction = -1;
     VaultEntry &card = vault.entries[ui.cardIndex];
@@ -1923,7 +1867,16 @@ void handleEditMode(uint32_t now) {
   if (!inEditMode && wasInEditMode) {
     if (mscMode == MSC_MODE_RESTORE) {                           // capture the dropped file, then ask its PIN
       bool captured = mscCaptureBackup(); mscLeave(); mscMode = MSC_MODE_EDIT;
-      if (captured) {
+      if (captured && mscBackup.version == 2) {                  // new file: ask for its 5-word phrase
+        memset(ui.phrase, 0, sizeof(ui.phrase)); resetBuilder(ui); uiGo(ui, UI_PHRASEIN);
+        String typed = phraseLetters(mscBackup.phrase);          // filled in after "Phrase:" in the file?
+        memset(mscBackup.phrase, 0, sizeof(mscBackup.phrase));
+        if (typed.length()) {                                    // yes: try it right away (wrong = type it on the device)
+          strncpy(ui.phrase, typed.c_str(), sizeof(ui.phrase) - 1);
+          phraseRestore(now);                                    // directly: a queued action would be cleared at the end of this loop
+        }
+        Serial.println(typed.length() ? "restore: file captured, trying its phrase" : "restore: file captured, asking phrase");
+      } else if (captured) {                                     // old LMBK1 file: ask the PIN it was made with
         ui.screen = UI_PIN; ui.pinMode = PIN_RESTORE; ui.pinSlot = 0;
         Serial.println("restore: file captured, asking PIN");
       } else {
@@ -2041,6 +1994,11 @@ void runCarouselUi(uint32_t now) {
   if (ui.autoOffSeconds && !usbNow && ui.screen != UI_EDITMODE && !typeText && now - lastInputMs > (uint32_t)ui.autoOffSeconds * 1000UL) {
     Serial.printf("auto-off: idle %ds\n", ui.autoOffSeconds);
     powerOff();
+  }
+  if (usbNow && !ui.locked && ui.screen != UI_EDITMODE && !typeText && now - lastInputMs > 30000) {   // on USB: lock after 30 s with no wheel or button
+    lockSession(); vaultForget(); mscBackupFree(); memset(ui.phrase, 0, sizeof(ui.phrase));
+    ui.locked = true; ui.pinMode = PIN_UNLOCK; ui.pinSlot = 0;
+    Serial.println("idle 30 s on USB: locked");
   }
 
   handleUiActions(now);

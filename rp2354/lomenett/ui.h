@@ -218,7 +218,10 @@ struct MenuState {
 
 enum UiScreen { UI_HOME, UI_PIN, UI_INFO, UI_MSG, UI_VAULT, UI_CARDS, UI_PWMENU, UI_PWSET, UI_CARDMENU, UI_SETTINGS,
                 UI_EDITMODE, UI_CHGPW, UI_NEWLABEL, UI_NEWTYPE, UI_NEWNUM, UI_CONFIRM, UI_ICONPICK, UI_CODES, UI_CODE,
-                UI_CODESET, UI_BACKUPS, UI_CLOCKASK, UI_CLOCKSYNC, UI_LOGIN, UI_SCREEN_COUNT };
+                UI_CODESET, UI_BACKUPS, UI_CLOCKASK, UI_CLOCKSYNC, UI_LOGIN,
+                UI_PHRASE,       // backup: show the 5 words, then check one
+                UI_PHRASEIN,     // restore: type the 5 words
+                UI_SCREEN_COUNT };
 enum UiPinMode { PIN_UNLOCK, PIN_CURRENT, PIN_NEW, PIN_CONFIRM, PIN_BACKUP, PIN_RESTORE };
 
 // Actions handed to the sketch through ui.pendingAction.
@@ -229,6 +232,8 @@ enum UiPinMode { PIN_UNLOCK, PIN_CURRENT, PIN_NEW, PIN_CONFIRM, PIN_BACKUP, PIN_
 #define ACT_PREFS      102    // a global pref changed: save
 #define ACT_RESTORE    103
 #define ACT_AUTOWIPE   104
+#define ACT_BACKUP     105    // phrase written down: lock the vault with it and show the backup drive
+#define ACT_PHRASERESTORE 106 // phrase typed: try it on the dropped backup
 #define ACT_INFO       110    // fill the INFO lines (asks the SE050)
 #define ACT_NEWPW      200    // create password entry ui.newLabel
 #define ACT_NEWCARD    201    // create card from ui.newLabel / newCardNumber / newCardExpiry / newCardCvv
@@ -312,6 +317,12 @@ struct Ui {
   char  newPin[5] = "";
   UiPinMode pinMode = PIN_UNLOCK;
   bool  busy = false;              // "CHECKING" while the sketch derives keys
+
+  // Backup phrase: 5 words like "ABLE ACID ACRE AGED ALOE" (kept in RAM only, wiped after use)
+  char  phrase[30] = "";
+  int   phraseStep = 0;            // 0 = warning, 1-5 = word 1-5 on screen, 6 = "which was word N?" check
+  int   phraseCheckWord = 0;       // which word (0-4) the check asks for
+  int   phrasePick = 0;            // which of the 5 words the wheel is on during the check
 
   // Preferences
   bool    autoEnter = false;       // legacy global; Enter is per entry now
@@ -791,6 +802,7 @@ static bool uiFrame(Adafruit_SSD1306 &gfx, Ui &ui, int wheelDelta, bool click, b
     if (ui.screen == UI_PIN) ui.pinMode = PIN_UNLOCK;
     if (ui.screen == UI_VAULT) ui.pickingForPasswordChange = false;
     if (ui.screen == UI_NEWLABEL) { ui.newLabelLength = 0; ui.newLabel[0] = 0; }
+    if (ui.screen == UI_PHRASE || ui.screen == UI_PHRASEIN) memset(ui.phrase, 0, sizeof(ui.phrase));   // leaving: forget the words
     uiBackOne(ui);
   }
   if (ui.screen == UI_MSG && now > ui.toastUntil) {
@@ -835,6 +847,47 @@ static bool uiFrame(Adafruit_SSD1306 &gfx, Ui &ui, int wheelDelta, bool click, b
   }
 
   // ---- full-panel screens (no status bar)
+  if ((screen == UI_PHRASE || screen == UI_PHRASEIN) && ui.busy) {   // the slow 200000-round lock/unlock is running
+    gfx.setCursor(0, portrait ? 60 : 12); gfx.print(screen == UI_PHRASE ? "LOCKING" : "CHECKING");
+    gfx.display(); return true;
+  }
+  if (screen == UI_PHRASE && ui.phraseStep == 0) {                 // the warning: write the words down
+    if (portrait) { gfx.setCursor(0, 40); gfx.print("WRITE"); gfx.setCursor(0, 52); gfx.print("DOWN"); gfx.setCursor(0, 64); gfx.print("5"); gfx.setCursor(0, 76); gfx.print("WORDS"); }
+    else { gfx.setCursor(0, 0); gfx.print("PASSPHRASE REQUIRED"); gfx.setCursor(0, 10); gfx.print("FOR BACKUP. WRITE"); gfx.setCursor(0, 20); gfx.print("DOWN THE 5 WORDS"); }
+    if (click) ui.phraseStep = 1;
+    gfx.display(); return true;
+  }
+  if (screen == UI_PHRASE && ui.phraseStep <= 5) {                 // one word per screen; click = next, wheel = back/forth
+    char counter[8]; snprintf(counter, sizeof(counter), "WORD %d", ui.phraseStep);
+    char word[5]; memcpy(word, ui.phrase + 5 * (ui.phraseStep - 1), 4); word[4] = 0;
+    gfx.setCursor(0, portrait ? 40 : 0); gfx.print(counter);
+    gfx.setTextSize(portrait ? 1 : 2); gfx.setCursor(portrait ? 4 : 40, portrait ? 60 : 14); gfx.print(word); gfx.setTextSize(1);
+    if (wheelDelta) { ui.phraseStep += wheelDelta; if (ui.phraseStep < 1) ui.phraseStep = 1; if (ui.phraseStep > 5) ui.phraseStep = 5; }
+    else if (click && ui.phraseStep < 5) ui.phraseStep++;
+    else if (click) {                                              // last word seen: now prove it was written down
+      ui.phraseStep = 6; ui.phraseCheckWord = now % 5;
+      ui.phrasePick = (ui.phraseCheckWord + 1 + (now / 7) % 4) % 5;   // start on a wrong word, so clicking straight away fails
+    }
+    gfx.display(); return true;
+  }
+  if (screen == UI_PHRASE) {                                       // the check: wheel through the 5 words, click the one asked for
+    char checkTitle[8]; snprintf(checkTitle, sizeof(checkTitle), "WORD %d?", ui.phraseCheckWord + 1);
+    char word[5]; memcpy(word, ui.phrase + 5 * ui.phrasePick, 4); word[4] = 0;
+    gfx.setCursor(0, portrait ? 40 : 0); gfx.print(checkTitle);
+    gfx.setTextSize(portrait ? 1 : 2); gfx.setCursor(portrait ? 4 : 40, portrait ? 60 : 14); gfx.print(word); gfx.setTextSize(1);
+    if (wheelDelta) ui.phrasePick = ((ui.phrasePick + wheelDelta) % 5 + 5) % 5;
+    else if (click) {
+      if (ui.phrasePick == ui.phraseCheckWord) ui.pendingAction = ACT_BACKUP;                              // right: make the backup
+      else { ui.phraseStep = 1; uiToast(ui, "WRONG WORD", now + 1200, UI_PHRASE); }                         // wrong: see the words again
+    }
+    gfx.display(); return true;
+  }
+  if (screen == UI_PHRASEIN) {                                     // restore: type the 5 words (spaces optional)
+    int result = uiBuilderFrame(gfx, ui, "ABCDEFGHIJKLMNOPQRSTUVWXYZ ", ui.phrase, sizeof(ui.phrase) - 1, 20, "PHRASE", wheelDelta, click, dtMs, now);
+    if (result == BUILDER_OK) ui.pendingAction = ACT_PHRASERESTORE;
+    else if (result == BUILDER_EXIT) { memset(ui.phrase, 0, sizeof(ui.phrase)); uiBackOne(ui); }
+    gfx.display(); return true;
+  }
   if (screen == UI_NEWLABEL) {
     int result = uiBuilderFrame(gfx, ui, LABEL_CHARS, ui.newLabel, sizeof(ui.newLabel) - 1, 1, "NAME", wheelDelta, click, dtMs, now);
     ui.newLabelLength = strlen(ui.newLabel);

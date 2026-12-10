@@ -179,34 +179,110 @@ static bool deriveKey(const String &pin, const byte *deviceSalt, int deviceSaltL
   return true;
 }
 
-// New PIN: write /vault.bin (SE050-bound if the chip answers) and set the session key.
+// ---- new PIN (first PIN, PIN change, old LMBK1 restore, migration)
+// A vault is only ever saved SE050-bound: if the chip doesn't answer, the PIN
+// is refused rather than falling back to a key a flash copy could crack.
+//
+// It is a small transaction so a chip or flash failure halfway never loses
+// the vault:
+//   setupPin(pin)   makes a new chip key + lock and a new /vault.bin, but
+//                   keeps the old chip key, old /vault.bin bytes and old
+//                   session key aside. false = nothing changed at all.
+//   vaultCommit()   (the caller) saves lock.bin under the new session key.
+//   pinChangeKeep() saved: throw the old chip key + lock away.
+//   pinChangeUndo() not saved: put the old /vault.bin, session key and chip
+//                   key back, and delete the new chip key + lock.
+static struct {
+  bool active;
+  uint8_t vaultBin[VAULT_BIN_SIZE_SE_BOUND]; int vaultBinLength;   // old /vault.bin (0 = there was none)
+  bool vaultBinWritten;                                             // the new /vault.bin replaced it
+  byte sessionKey[16]; bool sessionKeyReady;
+  uint32_t kekId; uint8_t pinHash[16]; bool pinHashValid;           // old chip key, and the hash that opens its lock
+  uint32_t newKekId; uint8_t newPinHash[16];
+} pinChange;
+
+static void pinChangeClear() {
+  memset(&pinChange, 0, sizeof(pinChange));
+}
+
+static void pinChangeKeep() {
+  if (!pinChange.active) return;
+  if (pinChange.pinHashValid) seDropVault(pinChange.kekId, pinChange.pinHash);
+  if (seExists(SE_KEK_ID)) seDelete(SE_KEK_ID);                     // lock-less key from earlier firmware: no vault uses it now
+  seOpen();
+  pinChangeClear();
+}
+
+static void pinChangeUndo() {
+  if (!pinChange.active) return;
+  seDropVault(pinChange.newKekId, pinChange.newPinHash);
+  if (pinChange.vaultBinWritten && pinChange.vaultBinLength) {
+    File file = LittleFS.open("/vault.tmp", "w");
+    size_t written = file ? file.write(pinChange.vaultBin, pinChange.vaultBinLength) : 0;
+    if (file) file.close();
+    if (written == (size_t)pinChange.vaultBinLength) LittleFS.rename("/vault.tmp", "/vault.bin");
+    else Serial.println("PIN change undo: vault.bin restore failed");
+  } else if (pinChange.vaultBinWritten) {
+    LittleFS.remove("/vault.bin");                                // there was no vault before this PIN
+  }
+  memcpy(sessionKey, pinChange.sessionKey, 16); sessionKeyReady = pinChange.sessionKeyReady;
+  seKekId = pinChange.kekId;
+  memcpy(seLastPinHash, pinChange.pinHash, 16); seLastPinHashValid = pinChange.pinHashValid;
+  pinChangeClear();
+  Serial.println("PIN change undone: old vault kept");
+}
+
 static bool setupPin(const String &pin) {
-  seForget();                                     // throw away the old vault's key + lock, if the old PIN opened it
+  if (pinChange.active) pinChangeUndo();          // an unfinished change: go back to the last saved state first
+
+  // Remember the old state, so a failure below can leave it exactly as it was.
+  pinChangeClear();
+  File oldFile = LittleFS.open("/vault.bin", "r");
+  if (oldFile) {
+    size_t size = oldFile.size();
+    if (size > 0 && size <= sizeof(pinChange.vaultBin)) pinChange.vaultBinLength = oldFile.read(pinChange.vaultBin, size);
+    oldFile.close();
+    if (pinChange.vaultBinLength <= 0 || (size_t)pinChange.vaultBinLength != size) { pinChangeClear(); return false; }   // can't keep a copy: don't touch it
+  }
+  memcpy(pinChange.sessionKey, sessionKey, 16); pinChange.sessionKeyReady = sessionKeyReady;
+  pinChange.kekId = seKekId;
+  memcpy(pinChange.pinHash, seLastPinHash, 16); pinChange.pinHashValid = seLastPinHashValid;
+
   byte salt[SALT_LEN], iv[IV_LEN];
-  roscRandomBytes(salt, SALT_LEN); roscRandomBytes(iv, IV_LEN);
+  do { roscRandomBytes(salt, SALT_LEN); seUseSalt(salt); } while (seKekId == pinChange.kekId);   // never reuse the old key's number
+  roscRandomBytes(iv, IV_LEN);
   byte deviceSalt[SALT_LEN + 8]; buildDeviceSalt(salt, deviceSalt);
-  seUseSalt(salt);                                // new vault -> new key + lock numbers
   byte pinHash[16];                               // the lock's password (same hash deriveKey makes)
   pbkdf2_hmac_sha256((const byte*)pin.c_str(), pin.length(), deviceSalt, sizeof(deviceSalt), PBKDF2_ITERATIONS, pinHash, 16);
-  bool seBound = seKekProvision(pinHash, 16);
+  pinChange.newKekId = seKekId; memcpy(pinChange.newPinHash, pinHash, 16);
+
+  byte checkKey[16] = {0}, newSessionKey[16] = {0}, markerCipher[32] = {0};
+  bool ok = seKekProvision(pinHash, 16);
   memset(pinHash, 0, 16);
-  if (!seBound) Serial.println("SE050: not available - vault will NOT be chip-bound");
-
-  byte checkKey[16];
-  if (!deriveKey(pin, deviceSalt, sizeof(deviceSalt), seBound, PBKDF2_ITERATIONS, checkKey)) return false;
-  byte markerCipher[32] = {0}; byte ivWorking[IV_LEN]; memcpy(ivWorking, iv, IV_LEN);
-  aesLib.encrypt((byte*)PIN_CHECK_MARKER, strlen(PIN_CHECK_MARKER), markerCipher, checkKey, 128, ivWorking);
-  memset(checkKey, 0, 16);
-
-  File file = LittleFS.open("/vault.bin", "w");
-  if (file) {
-    file.write(salt, SALT_LEN); file.write(iv, IV_LEN); file.write(markerCipher, 32);
-    if (seBound) file.write((const uint8_t*)"SE", 2);
-    file.close();
+  if (!ok) Serial.println("SE050: not answering - PIN refused, old vault kept");
+  ok = ok && deriveKey(pin, deviceSalt, sizeof(deviceSalt), true, PBKDF2_ITERATIONS, checkKey)
+          && deriveKey(pin, deviceSalt, sizeof(deviceSalt), true, PBKDF2_ITERATIONS + 1, newSessionKey);
+  if (ok) {
+    byte ivWorking[IV_LEN]; memcpy(ivWorking, iv, IV_LEN);
+    aesLib.encrypt((byte*)PIN_CHECK_MARKER, strlen(PIN_CHECK_MARKER), markerCipher, checkKey, 128, ivWorking);
+    File file = LittleFS.open("/vault.tmp", "w");                 // write aside, then rename: never a half-written vault.bin
+    size_t written = 0;
+    if (file) {
+      written += file.write(salt, SALT_LEN); written += file.write(iv, IV_LEN); written += file.write(markerCipher, 32);
+      written += file.write((const uint8_t*)"SE", 2);
+      file.close();
+    }
+    ok = written == VAULT_BIN_SIZE_SE_BOUND && LittleFS.rename("/vault.tmp", "/vault.bin");
+    pinChange.vaultBinWritten = ok;
+    if (!ok) { LittleFS.remove("/vault.tmp"); Serial.println("PIN: vault.bin write failed"); }
   }
-  bool ok = deriveKey(pin, deviceSalt, sizeof(deviceSalt), seBound, PBKDF2_ITERATIONS + 1, sessionKey);
-  sessionKeyReady = ok;
-  return ok;
+  memset(checkKey, 0, 16); memset(deviceSalt, 0, sizeof(deviceSalt));
+
+  pinChange.active = true;
+  if (!ok) { memset(newSessionKey, 0, 16); pinChangeUndo(); return false; }
+  memcpy(sessionKey, newSessionKey, 16); sessionKeyReady = true;
+  memset(newSessionKey, 0, 16);
+  return true;
 }
 
 // Check a PIN against /vault.bin; on success the session key is ready.

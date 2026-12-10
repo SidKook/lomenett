@@ -36,19 +36,25 @@ struct BackupData {
   byte salt[SALT_LEN], iv[IV_LEN];
   uint8_t *cipher = nullptr;                  // cipherLength + 1 bytes
   uint32_t cipherLength = 0;
+  uint8_t version = 2;                        // 1 = old file, locked with the PIN; 2 = locked with the 5-word phrase
+  char phrase[40] = "";                       // whatever the user typed after "Phrase:" in the dropped file
 };
 static BackupData mscBackup;
 static void mscBackupFree() {
   if (mscBackup.cipher) { memset(mscBackup.cipher, 0, mscBackup.cipherLength + 1); free(mscBackup.cipher); }
   mscBackup.cipher = nullptr; mscBackup.cipherLength = 0;
+  memset(mscBackup.phrase, 0, sizeof(mscBackup.phrase));
 }
 #define BACKUP_MAX_CIPHER (256u * 1024)
-// File: "LMBK1\r\n" hex(salt) "\r\n" hex(iv) "\r\n" hex(cipher) "\r\n"
-static uint32_t backupFileSize() { return 7 + 2 * SALT_LEN + 2 + 2 * IV_LEN + 2 + 2 * mscBackup.cipherLength + 2; }
+// File: "LMBK2\r\n" hex(salt) "\r\n" hex(iv) "\r\n" hex(cipher) "\r\n" "Phrase: \r\n"
+// The "Phrase:" line is left empty on purpose: the user types the words
+// there when restoring, so they never have to spell them on the device.
+static const char PHRASE_LINE[] = "Phrase: \r\n";
+static uint32_t backupFileSize() { return 7 + 2 * SALT_LEN + 2 + 2 * IV_LEN + 2 + 2 * mscBackup.cipherLength + 2 + strlen(PHRASE_LINE); }
 static char backupFileByte(uint32_t offset) {
   static const char HEX_DIGITS[] = "0123456789ABCDEF";
   auto hexAt = [](const uint8_t *data, uint32_t pos) { uint8_t b = data[pos / 2]; return HEX_DIGITS[(pos & 1) ? (b & 15) : (b >> 4)]; };
-  if (offset < 7) return "LMBK1\r\n"[offset];
+  if (offset < 7) return "LMBK2\r\n"[offset];
   offset -= 7;
   if (offset < 2 * SALT_LEN) return hexAt(mscBackup.salt, offset);
   offset -= 2 * SALT_LEN;
@@ -61,6 +67,8 @@ static char backupFileByte(uint32_t offset) {
   if (offset < 2 * mscBackup.cipherLength) return hexAt(mscBackup.cipher, offset);
   offset -= 2 * mscBackup.cipherLength;
   if (offset < 2) return "\r\n"[offset];
+  offset -= 2;
+  if (offset < strlen(PHRASE_LINE)) return PHRASE_LINE[offset];
   return 0;
 }
 static int mscVirtualStart = 0, mscVirtualSectors = 0;   // BACKUP.LMB's sectors, served by backupFileByte
@@ -279,8 +287,8 @@ static bool mscBuildImage() {
   }
   if (!mscFormat()) { mscFreeDisk(); return false; }
   const char *readme =
-      mscMode == MSC_MODE_BACKUP  ? "Lomenett Vault - BACKUP\r\nCopy BACKUP.LMB somewhere safe. It is encrypted\r\nwith your PIN and can be restored onto any device.\r\n" :
-      mscMode == MSC_MODE_RESTORE ? "Lomenett Vault - RESTORE\r\nDrop your BACKUP.LMB file here, then eject. You\r\nwill be asked for the PIN it was made with.\r\n" :
+      mscMode == MSC_MODE_BACKUP  ? "Lomenett Vault - BACKUP\r\nCopy BACKUP.LMB somewhere safe. It is locked with\r\nthe 5-word phrase you wrote down, not your PIN. It\r\ncan be restored onto any device with that phrase.\r\nNever save the phrase inside the file you keep.\r\n" :
+      mscMode == MSC_MODE_RESTORE ? "Lomenett Vault - RESTORE\r\nDrop your BACKUP.LMB file here, then eject.\r\nTo skip typing the words on the device, open a COPY\r\nof BACKUP.LMB, write them after \"Phrase:\" on the last\r\nline (spaces and case don't matter), and drop that.\r\nOtherwise you will be asked for the words (very old\r\nbackups ask for the PIN they were made with).\r\n" :
                                     README_TXT;
   int nextCluster = mscPlaceFile("README  TXT", 1, (const uint8_t*)readme, strlen(readme), 2);
   if (mscMode == MSC_MODE_BACKUP && nextCluster > 0) {      // BACKUP.LMB: FAT chain + entry, bytes made on read
@@ -362,7 +370,8 @@ static bool mscDecodeBackup() {
   if (!found) return false;
   const MscFile &file = *found;
   const int size = file.length();
-  for (int k = 0; k < 5; k++) if (file[k] != "LMBK1"[k]) return false;
+  for (int k = 0; k < 4; k++) if (file[k] != "LMBK"[k]) return false;
+  if (file[4] != '1' && file[4] != '2') return false;    // "LMBK1" (old, PIN) or "LMBK2" (phrase)
   auto lineEnd = [&](int from) { while (from < size && file[from] != '\n') from++; return from; };
   auto nibble = [](char ch) { return ch <= '9' ? ch - '0' : (ch | 32) - 'a' + 10; };
   auto hexDigits = [&](int from, int to) { uint32_t n = 0; for (int p = from; p < to; p++) if (isxdigit((unsigned char)file[p])) n++; return n; };
@@ -390,6 +399,17 @@ static bool mscDecodeBackup() {
     decode(cipherStart, cipherEnd, cipher, cipherLength);
     cipher[cipherLength] = 0;
     mscBackup.cipher = cipher; mscBackup.cipherLength = cipherLength;
+    mscBackup.version = file[4] - '0';
+    for (int p = cipherEnd; p + 7 <= size; p++) {          // find "Phrase:" (any case) and keep the rest of that line
+      bool found = true;
+      for (int k = 0; k < 7 && found; k++) found = tolower((unsigned char)file[p + k]) == "phrase:"[k];
+      if (!found) continue;
+      int n = 0;
+      for (int q = p + 7; q < size && file[q] != '\r' && file[q] != '\n' && n < (int)sizeof(mscBackup.phrase) - 1; q++)
+        mscBackup.phrase[n++] = file[q];
+      mscBackup.phrase[n] = 0;
+      break;
+    }
   } else {
     LogRef.println("  restore: out of RAM for the backup");
   }

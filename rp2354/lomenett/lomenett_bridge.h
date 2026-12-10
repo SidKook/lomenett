@@ -6,7 +6,7 @@
 // Everything on screen goes over the cable while on; remove the #define below
 // to compile it out.
 
-#define LOMENETT_BRIDGE
+// #define LOMENETT_BRIDGE    // off: any program on the PC could turn it on and see the screen
 
 #ifdef LOMENETT_BRIDGE
 
