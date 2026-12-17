@@ -7,7 +7,7 @@
 //   GP12      wheel push switch (to GND, internal pull-up)
 //   GP13/14   wheel A/B (external pull-ups + RC)
 //   GP11  <-  CH32 PA1: select button level, plus ack pulses
-//   GP18  ->  CHecho time $(date +%s) > /dev/serial/by-id/usb-Lomenett*32 PC1: "OLED ready" at boot, double pulse = "cut power"
+//   GP18  ->  CH32 PC1: "OLED ready" at boot, double pulse = "cut power"
 //   GP16 power mux status (high = USB), GP25 LED, GP26 battery sense (/2)
 // The select button is wired to the CH32, which debounces it and mirrors it here.
 
@@ -48,6 +48,15 @@ static uint8_t accelI2cAddress = 0x18;   // 0x18 or 0x19 (SA0), probed at boot
 
 #define SHUTDOWN_PRESSES   5
 #define SHUTDOWN_WINDOW_MS 2000
+
+// Shutdown request on READY: two rising edges within the CH32's window.
+// The GP18-PC1 link is weak and slow to fall: pc1test on the V3.6 board
+// showed the CH32 needs READY low for 50-100 ms before it sees it (highs are
+// seen at 10 ms). So: low first, then high, a long low, high.
+#define SHUTDOWN_EDGE_WINDOW_MS 600   // = SUP_SHUTDOWN_DOUBLE_EDGE_MS on the CH32
+#define SHUTDOWN_HIGH_MS        150
+#define SHUTDOWN_GAP_LOW_MS     250   // > 2x the measured 100 ms; edges 400 ms apart
+#define SHUTDOWN_LOW_FIRST_MS   300
 
 // SSD1306 commands
 #define OLED_CMD_DISPLAY_OFF   0xAE
@@ -449,13 +458,21 @@ void drawSadBattery(float volts) {
   oled.display();
 }
 
-// Two rising edges on READY within 150 ms = "shutdown done, cut power".
-// (A single edge is the boot handshake.) READY must be low on entry.
+// Two rising edges on READY within SHUTDOWN_EDGE_WINDOW_MS = "cut power".
+// (A single edge is the boot handshake.) Leaves READY high.
 void sendShutdownDoublePulse() {
-  digitalWrite(PIN_READY, HIGH); delay(30);
-  digitalWrite(PIN_READY, LOW);  delay(30);
+  digitalWrite(PIN_READY, LOW);  delay(SHUTDOWN_LOW_FIRST_MS);
+  digitalWrite(PIN_READY, HIGH); delay(SHUTDOWN_HIGH_MS);
+  digitalWrite(PIN_READY, LOW);  delay(SHUTDOWN_GAP_LOW_MS);
   digitalWrite(PIN_READY, HIGH);
 }
+
+// What the CH32 heard, told by its MIRROR ack: while ON it acks a LONE READY
+// edge (one with no second edge inside the window) with a 100 ms pulse.
+//   ack after a shutdown request  = it heard one of the two edges, not both
+//   no ack and power still on     = it heard neither (never saw READY low->high)
+// An ack lands SHUTDOWN_EDGE_WINDOW_MS (+ debounce) after the edge it heard.
+#define CH32_ACK_WAIT_MS (SHUTDOWN_EDGE_WINDOW_MS + 600)
 
 // Turn the panel off, ask the CH32 to cut power, then wait for it.
 void powerOff() {
@@ -473,29 +490,139 @@ void powerOff() {
   sendShutdownDoublePulse();
   Serial.println("waiting for the CH32 to cut power");
   // Still running: either RT_EN is bridged (rail can't drop) or the CH32
-  // missed it. Resend a few times (harmless if it's already off). A new
-  // MIRROR rising edge means the user powered back on: reboot. MIRROR edges
-  // are ignored for 500 ms after each send (acks, the held off-press).
-  const uint32_t RETRY_INTERVAL_MS = 1000;
+  // missed it. Resend a few times (harmless if it's already off). MIRROR
+  // rising edges within CH32_ACK_WAIT_MS of a send are the CH32's lone-edge
+  // ack ("heard one pulse"); later ones mean the user powered back on: reboot.
+  // Blue LED while waiting: slow blink = CH32 heard nothing on PC1,
+  // fast blink = it heard one pulse but not two.
+  const uint32_t RETRY_INTERVAL_MS = 2000;     // > CH32_ACK_WAIT_MS
   const int      MAX_RETRIES = 5;
-  int      retries = 0;
-  uint32_t ignoreMirrorSince = millis();
-  uint32_t lastPulseMs = ignoreMirrorSince;
+  int      retries = 0, onePulseAcks = 0;
+  uint32_t lastPulseMs = millis();
   bool mirrorWasHigh = true;                   // a press may still be held from the off gesture
   while (1) {
-    digitalWrite(PIN_STATUS_LED, millis() / 250 % 2);
+    digitalWrite(PIN_STATUS_LED, millis() / (onePulseAcks ? 80 : 400) % 2);
     if (retries < MAX_RETRIES && millis() - lastPulseMs >= RETRY_INTERVAL_MS) {
       retries++;
       Serial.printf("still powered, resending shutdown (%d/%d)\n", retries, MAX_RETRIES);
-      digitalWrite(PIN_READY, LOW); delay(30);   // READY is high: drop it so the next rise is an edge
       sendShutdownDoublePulse();
-      lastPulseMs = ignoreMirrorSince = millis();
+      lastPulseMs = millis();
     }
     bool mirrorHigh = digitalRead(PIN_MIRROR);
-    if (mirrorHigh && !mirrorWasHigh && millis() - ignoreMirrorSince > 500) rp2040.reboot();
+    if (mirrorHigh && !mirrorWasHigh) {
+      if (millis() - lastPulseMs < CH32_ACK_WAIT_MS) {
+        onePulseAcks++;
+        Serial.printf("CH32 acked: it heard only ONE of the two pulses on PC1 (%d so far)\n", onePulseAcks);
+      } else {
+        rp2040.reboot();
+      }
+    }
     mirrorWasHigh = mirrorHigh;
     delay(10);
   }
+}
+
+// ------------------------------------------------------------ PC1 link test
+// "pc1test": finds how long READY must sit high, and low, before the CH32
+// sees it, using the lone-edge ack the CH32 already sends while ON (no CH32
+// change needed). Rising edges are kept > SHUTDOWN_EDGE_WINDOW_MS apart so
+// two never pair up into a shutdown request.
+
+// Waits for a MIRROR rising edge; returns ms since sinceMs, or -1 at timeoutMs.
+// If dropAtMs > 0, READY is pulled low that long after sinceMs (the ack can
+// arrive while READY is still high, so watch from the rise).
+static int32_t waitCh32Ack(uint32_t sinceMs, uint32_t timeoutMs, uint32_t dropAtMs = 0) {
+  bool was = digitalRead(PIN_MIRROR);
+  while (millis() - sinceMs < timeoutMs) {
+    if (dropAtMs && millis() - sinceMs >= dropAtMs) { digitalWrite(PIN_READY, LOW); dropAtMs = 0; }
+    bool level = digitalRead(PIN_MIRROR);
+    if (level && !was) {
+      int32_t latency = millis() - sinceMs;
+      while (digitalRead(PIN_MIRROR) && millis() - sinceMs < timeoutMs + 500) delay(1);   // let the ack end
+      if (dropAtMs) { while (millis() - sinceMs < dropAtMs) delay(1); digitalWrite(PIN_READY, LOW); }
+      return latency;
+    }
+    was = level; delay(1);
+  }
+  return -1;
+}
+
+// One READY rise, held highMs then dropped. Returns ack latency or -1.
+static int32_t pc1PingHigh(uint32_t highMs) {
+  digitalWrite(PIN_READY, HIGH);
+  uint32_t riseMs = millis();
+  int32_t latency = waitCh32Ack(riseMs, CH32_ACK_WAIT_MS, highMs);
+  digitalWrite(PIN_READY, LOW);
+  delay(latency < 0 ? SHUTDOWN_EDGE_WINDOW_MS + 300 : 300);   // a late edge must not pair with the next
+  return latency;
+}
+
+// From READY high (already heard), drop it for lowMs and raise it again.
+// Acked only if the CH32 saw the low. Returns latency, -1 = no ack,
+// -2 = setup rise not heard (trial doesn't count).
+static int32_t pc1PingLow(uint32_t lowMs) {
+  digitalWrite(PIN_READY, HIGH);
+  int32_t setup = waitCh32Ack(millis(), CH32_ACK_WAIT_MS);
+  if (setup < 0) { digitalWrite(PIN_READY, LOW); delay(SHUTDOWN_EDGE_WINDOW_MS + 300); return -2; }
+  delay(200);
+  digitalWrite(PIN_READY, LOW);
+  delay(lowMs);
+  digitalWrite(PIN_READY, HIGH);
+  uint32_t riseMs = millis();
+  int32_t latency = waitCh32Ack(riseMs, CH32_ACK_WAIT_MS);
+  digitalWrite(PIN_READY, LOW);
+  delay(latency < 0 ? SHUTDOWN_EDGE_WINDOW_MS + 300 : 300);
+  return latency;
+}
+
+void cmdPc1Test() {
+  static const uint16_t TIMES_MS[] = { 10, 20, 30, 50, 100, 150, 300 };
+  const int N = sizeof(TIMES_MS) / sizeof(TIMES_MS[0]), TRIALS = 5;
+  const int32_t EXPECTED_MS = SHUTDOWN_EDGE_WINDOW_MS + 20;   // window + CH32 debounce
+  Serial.println("PC1 link test (~2 min). Don't touch the select button.");
+  Serial.printf("An ack ~%ld ms after a rise means the CH32 read it; much later = a slow line.\n", (long)EXPECTED_MS);
+  digitalWrite(PIN_READY, LOW); delay(SHUTDOWN_EDGE_WINDOW_MS + 300);
+
+  int minHigh = -1, minLow = -1;
+  long allLatencySum = 0; int allHeard = 0;
+  Serial.println("\nREADY high for   CH32 heard   ack after");
+  for (int t = 0; t < N; t++) {
+    int heard = 0; long latencySum = 0;
+    for (int i = 0; i < TRIALS; i++) { int32_t a = pc1PingHigh(TIMES_MS[t]); if (a >= 0) { heard++; latencySum += a; } }
+    allHeard += heard; allLatencySum += latencySum;
+    Serial.printf("  %4u ms         %d/%d", TIMES_MS[t], heard, TRIALS);
+    if (heard) Serial.printf("          %ld ms", latencySum / heard);
+    Serial.println();
+    if (heard == TRIALS && minHigh < 0) minHigh = TIMES_MS[t];
+  }
+
+  Serial.println("\nREADY low for    CH32 heard   ack after");
+  for (int t = 0; t < N; t++) {
+    int heard = 0, counted = 0; long latencySum = 0;
+    for (int i = 0; i < TRIALS; i++) {
+      int32_t a = pc1PingLow(TIMES_MS[t]);
+      if (a == -2) continue;
+      counted++;
+      if (a >= 0) { heard++; latencySum += a; }
+    }
+    Serial.printf("  %4u ms         %d/%d", TIMES_MS[t], heard, counted);
+    if (heard) Serial.printf("          %ld ms", latencySum / heard);
+    if (counted < TRIALS) Serial.printf("   (%d setup rises unheard)", TRIALS - counted);
+    Serial.println();
+    if (counted && heard == counted && minLow < 0) minLow = TIMES_MS[t];
+  }
+
+  Serial.println();
+  if (allHeard && allLatencySum / allHeard < SHUTDOWN_EDGE_WINDOW_MS - 150)
+    Serial.printf("WARNING: acks come after ~%ld ms, not ~%ld: the CH32 is running OLD firmware\n"
+                  "         (shorter shutdown window) and won't take this RP's shutdown pulse. Reflash it.\n",
+                  allLatencySum / allHeard, (long)EXPECTED_MS);
+  if (minHigh < 0 || minLow < 0)
+    Serial.println("verdict: the CH32 never reliably read PC1 - the link is (nearly) open");
+  else
+    Serial.printf("verdict: needs >= %d ms high and >= %d ms low; shutdown pulse is %d ms high, %d ms low: %s\n",
+                  minHigh, minLow, SHUTDOWN_HIGH_MS, SHUTDOWN_GAP_LOW_MS,
+                  (SHUTDOWN_HIGH_MS >= 2 * minHigh && SHUTDOWN_GAP_LOW_MS >= 2 * minLow) ? "OK" : "TOO SHORT");
 }
 
 // ------------------------------------------------------------ commands
@@ -531,6 +658,7 @@ void cmdHelp() {
   Serial.println("  totp add <name> <base32 secret | otpauth:// link>");
   Serial.println("  test          check every peripheral");
   Serial.println("  off           power the board down");
+  Serial.println("  pc1test       what the CH32 reads on PC1 (READY link check, ~2 min)");
   Serial.println();
   Serial.println("The wheel turns, the wheel clicks, and the select button on");
   Serial.println("the side is handled by the CH32 and mirrored to us.");
@@ -1661,6 +1789,7 @@ void runCommand(char *line) {
                   onUsb() ? "USB" : "battery", gauge.battery_offset_volts, gauge.usb_offset_volts);
   }
   else if (IS("off"))      powerOff();
+  else if (IS("pc1test"))  cmdPc1Test();
   else if (*line)          Serial.printf("no such command: %s (try help)\n", line);
   #undef IS
 }
@@ -1670,7 +1799,9 @@ void runCommand(char *line) {
 // Boot handshake: one rising edge on READY = "OLED registers loaded", so the
 // CH32 turns on the panel's VBAT (never VCC before VDD). It acks on MIRROR.
 // Works after a reflash too (the CH32 acks a lone edge while ON). Never
-// pulse twice here: two edges within 150 ms means "cut power".
+// pulse twice here: two edges within SHUTDOWN_EDGE_WINDOW_MS means "cut power".
+// The ack comes SHUTDOWN_EDGE_WINDOW_MS after the edge (the CH32 waits out
+// the window to be sure it's a lone edge).
 void bootHandshake() {
   Serial.println("telling the CH32 the OLED is ready");
   digitalWrite(PIN_READY, HIGH);
@@ -1691,12 +1822,17 @@ void bootHandshake() {
 
 void setup() {
   Serial.begin(115200);
-  uint32_t startMs = millis();
-  while (!Serial && millis() - startMs < 3000) delay(10);
+  pinMode(PIN_USB_POWER, INPUT);              // GP16 mux status: high = USB
+  delay(1);
+  if (digitalRead(PIN_USB_POWER)) {
+    uint32_t startMs = millis();
+    while (!Serial && millis() - startMs < 3000) delay(10);
+  }
 
   pinMode(PIN_STATUS_LED, OUTPUT);
   pinMode(PIN_MIRROR, INPUT);
   pinMode(PIN_READY, OUTPUT);
+  gpio_set_drive_strength(PIN_READY, GPIO_DRIVE_STRENGTH_12MA);   // weak GP18-PC1 link: drive it as hard as we can
   digitalWrite(PIN_READY, LOW);
   pinMode(PIN_WHEEL_SWITCH, INPUT_PULLUP);   // the only input without a board pull-up
   pinMode(PIN_WHEEL_A, INPUT);

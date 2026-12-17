@@ -28,7 +28,7 @@
 // and nothing counts until PC1 has read idle low for READY_ARM_TICKS since the
 // rail came on (a booting RP isn't driving yet).
 
-#define READY_STABLE_TICKS  3   // 3 x 5 ms = 15 ms steady before a level counts (RP pulses are 30 ms)
+#define READY_STABLE_TICKS  3   // 3 x 5 ms = 15 ms steady before a level counts (RP pulses are 150 ms)
 #define READY_ARM_TICKS    20   // 20 x 5 ms = 100 ms idle low before signals count
 
 // Diagnostic builds (define one at the top to build it; never ship them):
