@@ -1,0 +1,5 @@
+-I.
+-I../../ch32fun
+-I../../ch32fun/../extralibs
+-DCH32V003
+-Wno-implicit-function-declaration

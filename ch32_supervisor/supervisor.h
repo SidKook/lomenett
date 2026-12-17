@@ -14,9 +14,19 @@
 #define SUP_VBAT_SETTLE_MS           100
 #define SUP_VBAT_OFF_BEFORE_3V3_MS    50
 #define SUP_FAILSAFE_HOLD_MS        8000   // hold button this long to force power off
-#define SUP_SHUTDOWN_DOUBLE_EDGE_MS  150   // two ready edges this close = "cut power"
+#define SUP_SHUTDOWN_DOUBLE_EDGE_MS  600   // two ready edges this close = "cut power"
+                                           // (RP: SHUTDOWN_EDGE_WINDOW_MS, must match)
 #define SUP_BOOT_GRACE_MS          10000   // no sleep this soon after reset (debug window)
 #define SUP_BRIDGE_DETECT_TICKS        5   // same RT_EN reading this many loops = decided
+
+// Wake report: the boot ack (VBAT up) is stretched to say how many times the
+// chip woke from standby since the last power-on. The RP times it.
+//   ack = SUP_WAKE_REPORT_BASE_MS + SUP_WAKE_REPORT_MS_PER_WAKE * wakes
+// Base 150 (not 100) so the RP can tell this firmware from an older one.
+// 1 = it slept and the first power-on press woke it. 0 = it never slept.
+#define SUP_WAKE_REPORT_BASE_MS      150
+#define SUP_WAKE_REPORT_MS_PER_WAKE   20
+#define SUP_WAKE_REPORT_MAX          100   // reported as "100 or more"
 
 typedef enum {
     SUP_OFF,             // rails down, watching for the power-on gesture
@@ -52,15 +62,19 @@ typedef struct {
     uint32_t last_gesture_press_at;
     uint8_t  gesture_press_count;
     uint8_t  ack_pulse_active;
+    uint32_t ack_pulse_ms;            // length of the current ack pulse
     uint8_t  vbat_ack_sent;
     uint8_t  ready_edge_pending;      // one ready edge seen while ON, waiting for a second
     uint32_t ready_edge_at;
+    uint8_t  ready_edge_handled;      // the pending edge was already used as the boot handshake
 
     // Standby gate (see supervisor_should_enter_standby).
     uint8_t  rail_bridged;            // RT_EN solder bridge: 3V3 can't be turned off
     uint8_t  sleep_disabled;          // button held at power-on: stay flashable
     uint8_t  enable_read_high_ticks;  // PC4 read high this many loops in a row (rail off)
     uint8_t  enable_read_low_ticks;   // ... read low
+
+    uint8_t  standby_wakes;           // wakes from standby since the last boot ack (saturates)
 } supervisor_t;
 
 // start_on: 3V3 is already live (RT_EN bridged on the bench), skip the gesture.
@@ -86,10 +100,18 @@ static void supervisor_enter_state(supervisor_t *sup, supervisor_state_t new_sta
     sup->state_entered_at = now;
 }
 
-static void supervisor_start_ack_pulse(supervisor_t *sup, uint32_t now)
+static void supervisor_start_ack_pulse(supervisor_t *sup, uint32_t now, uint32_t length_ms)
 {
     sup->ack_pulse_active = 1;
     sup->ack_pulse_started_at = now;
+    sup->ack_pulse_ms = length_ms;
+}
+
+// Boot ack length for the wake report (see SUP_WAKE_REPORT_BASE_MS).
+static uint32_t supervisor_wake_report_ms(uint8_t wakes)
+{
+    if (wakes > SUP_WAKE_REPORT_MAX) wakes = SUP_WAKE_REPORT_MAX;
+    return SUP_WAKE_REPORT_BASE_MS + (uint32_t)SUP_WAKE_REPORT_MS_PER_WAKE * wakes;
 }
 
 static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
@@ -118,7 +140,7 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
     uint8_t ready_rising_edge = (in->ready_line_high && !sup->ready_line_previous);
     sup->ready_line_previous = in->ready_line_high;
 
-    if (sup->ack_pulse_active && (now - sup->ack_pulse_started_at) >= SUP_ACK_PULSE_MS)
+    if (sup->ack_pulse_active && (now - sup->ack_pulse_started_at) >= sup->ack_pulse_ms)
         sup->ack_pulse_active = 0;
 
     // Failsafe: long hold forces power off even if the RP is hung.
@@ -127,6 +149,32 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
         sup->out.vbat_enable = 0;
         supervisor_enter_state(sup, SUP_SHUTDOWN, now);
         return;
+    }
+
+    // Shutdown request: two ready edges within SUP_SHUTDOWN_DOUBLE_EDGE_MS.
+    // Honoured in any powered state, like the failsafe, so a CH32 that is out
+    // of step with the RP (e.g. still in WAIT_OLED) still cuts power.
+    // WAIT_OLED takes the first edge as "OLED ready" at once (no boot delay)
+    // and marks it handled; ON only acts on a lone edge (ready_lone_edge)
+    // once the window has closed: an RP reboot, so ack it.
+    uint8_t ready_lone_edge = 0;
+    if (sup->state != SUP_OFF && sup->state != SUP_SHUTDOWN) {
+        if (sup->ready_edge_pending && (now - sup->ready_edge_at) > SUP_SHUTDOWN_DOUBLE_EDGE_MS) {
+            sup->ready_edge_pending = 0;
+            ready_lone_edge = !sup->ready_edge_handled;
+            sup->ready_edge_handled = 0;
+        }
+        if (ready_rising_edge) {
+            if (sup->ready_edge_pending) {             // second edge inside the window
+                sup->ready_edge_pending = 0;
+                sup->out.vbat_enable = 0;              // panel power off first
+                supervisor_enter_state(sup, SUP_SHUTDOWN, now);
+                return;
+            }
+            sup->ready_edge_pending = 1;
+            sup->ready_edge_handled = 0;
+            sup->ready_edge_at = now;
+        }
     }
 
     switch (sup->state) {
@@ -148,7 +196,8 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
         break;
 
     case SUP_WAIT_OLED:
-        if (ready_rising_edge) {
+        if (ready_rising_edge) {                       // "OLED ready" (a second edge soon = shutdown)
+            sup->ready_edge_handled = 1;
             sup->out.vbat_enable = 1;
             sup->vbat_ack_sent = 0;
             supervisor_enter_state(sup, SUP_VBAT_ACK, now);
@@ -158,7 +207,8 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
     case SUP_VBAT_ACK:
         if (!sup->vbat_ack_sent) {
             if ((now - sup->state_entered_at) >= SUP_VBAT_SETTLE_MS) {
-                supervisor_start_ack_pulse(sup, now);
+                supervisor_start_ack_pulse(sup, now, supervisor_wake_report_ms(sup->standby_wakes));
+                sup->standby_wakes = 0;                // reported: count afresh for the next off period
                 sup->vbat_ack_sent = 1;
             }
         } else if (!sup->ack_pulse_active) {
@@ -167,19 +217,8 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
         break;
 
     case SUP_ON:
-        if (ready_rising_edge) {
-            if (sup->ready_edge_pending && (now - sup->ready_edge_at) <= SUP_SHUTDOWN_DOUBLE_EDGE_MS) {
-                sup->ready_edge_pending = 0;           // second edge: shutdown request
-                sup->out.vbat_enable = 0;              // panel power off first
-                supervisor_enter_state(sup, SUP_SHUTDOWN, now);
-            } else {
-                sup->ready_edge_pending = 1;
-                sup->ready_edge_at = now;
-            }
-        } else if (sup->ready_edge_pending && (now - sup->ready_edge_at) > SUP_SHUTDOWN_DOUBLE_EDGE_MS) {
-            sup->ready_edge_pending = 0;               // lone edge: RP rebooted, ack it
-            supervisor_start_ack_pulse(sup, now);
-        }
+        if (ready_lone_edge)                           // RP rebooted (e.g. USB reflash): ack it
+            supervisor_start_ack_pulse(sup, now, SUP_ACK_PULSE_MS);
         break;
 
     case SUP_SHUTDOWN:
@@ -188,6 +227,7 @@ static void supervisor_tick(supervisor_t *sup, const supervisor_inputs_t *in)
             sup->ack_pulse_active = 0;
             sup->gesture_press_count = 0;
             sup->ready_edge_pending = 0;
+            sup->ready_edge_handled = 0;
             supervisor_enter_state(sup, SUP_OFF, now);
         }
         break;
@@ -257,6 +297,7 @@ static void supervisor_woke_from_sleep(supervisor_t *sup, uint32_t now)
     sup->button_pressed_at = now;
     sup->gesture_press_count = 1;
     sup->last_gesture_press_at = now;
+    if (sup->standby_wakes < 255) sup->standby_wakes++;
 }
 
 #endif // SUPERVISOR_H

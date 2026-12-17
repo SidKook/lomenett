@@ -18,7 +18,7 @@ typedef enum {
 
 #define RP_BOOT_MS            300
 #define RP_SHUTDOWN_MS        200
-#define RP_PULSE_HALF_MS       30   // half-period of the shutdown double pulse
+#define RP_PULSE_HALF_MS      150   // half-period of the shutdown double pulse
 #define RP_PRESS_HISTORY        8
 
 typedef struct {
@@ -260,6 +260,8 @@ static void test_bench_boot(void)
     check("VBAT enabled", sup.out.vbat_enable == 1);
     check("RP got its ack", rp.got_ack == 1);
     check("PC1 released after handshake", rp.ready_line_out == 0);
+    run_for(SUP_SHUTDOWN_DOUBLE_EDGE_MS + 500);
+    check("boot edge not acked twice (no phantom press)", rp.press_count == 0);
 }
 
 static void test_cold_boot(void)
@@ -329,6 +331,31 @@ static void test_failsafe(void)
     check("back to OFF", sup.state == SUP_OFF);
 }
 
+// The shutdown double pulse cuts power in every powered state, like the
+// failsafe: the CH32 may be out of step with the RP (missed boot edge).
+static void test_shutdown_any_powered_state(void)
+{
+    begin_test("shutdown double pulse in WAIT_OLED / VBAT_ACK", 0);
+    rp_model_enabled = 0;
+    for (int i = 0; i < 5; i++) press();
+    run_for(200);
+    check("waiting for the OLED edge", sup.state == SUP_WAIT_OLED);
+    manual_ready_line = 1; run_for(30); manual_ready_line = 0; run_for(30); manual_ready_line = 1; run_for(30);
+    run_for(SUP_VBAT_OFF_BEFORE_3V3_MS + 50);
+    check("double pulse in WAIT_OLED cuts power", sup.state == SUP_OFF && sup.out.rail_3v3_enable == 0);
+    check("VBAT off again", sup.out.vbat_enable == 0);
+
+    begin_test("shutdown double pulse during the boot ack", 1);
+    rp_model_enabled = 0;
+    run_for(100);
+    manual_ready_line = 1; run_for(60);                                   // first edge: handshake
+    check("first edge starts the handshake at once", sup.state == SUP_VBAT_ACK && sup.out.vbat_enable);
+    manual_ready_line = 0; run_for(30); manual_ready_line = 1; run_for(30);
+    manual_ready_line = 0; run_for(30); manual_ready_line = 1; run_for(30);
+    run_for(SUP_VBAT_OFF_BEFORE_3V3_MS + 50);
+    check("double pulse in VBAT_ACK cuts power", sup.state == SUP_OFF && sup.out.rail_3v3_enable == 0);
+}
+
 static void test_mirror_without_oled(void)
 {
     begin_test("buttons mirror while OLED handshake is pending", 0);
@@ -368,7 +395,7 @@ static void test_rp_reboot(void)
     check("up and running", sup.state == SUP_ON);
 
     rp_init(&rp);
-    run_for(RP_BOOT_MS + 400);
+    run_for(RP_BOOT_MS + SUP_SHUTDOWN_DOUBLE_EDGE_MS + 400);   // reboot ack waits out the window
     check("supervisor stayed ON", sup.state == SUP_ON);
     check("rails untouched", sup.out.rail_3v3_enable == 1 && sup.out.vbat_enable == 1);
     check("RP's handshake was acked", rp.got_ack == 1);
@@ -536,6 +563,65 @@ static void test_no_sleep_when_held_at_power_on(void)
     check("and still off", power_on_count == 0);
 }
 
+// ------------------------------------------------ wake report (boot ack)
+
+// Five presses, then time the mirror line's boot ack the way the RP does.
+// Returns the ack length in ms, or -1 if the handshake never finished.
+static int power_on_and_time_ack(void)
+{
+    for (int i = 0; i < 5; i++) press();
+    int ack_ms = 0;
+    for (int t = 0; t < 5000 && sup.state != SUP_ON; t += SUP_TICK_MS) {
+        run_for(SUP_TICK_MS);
+        if (sup.out.mirror_line) ack_ms += SUP_TICK_MS;
+    }
+    return sup.state == SUP_ON ? ack_ms : -1;
+}
+
+static int ack_says(int ack_ms, int wakes)
+{
+    int expected = SUP_WAKE_REPORT_BASE_MS + SUP_WAKE_REPORT_MS_PER_WAKE * wakes;
+    return ack_ms >= expected - SUP_TICK_MS && ack_ms <= expected + SUP_TICK_MS;
+}
+
+static void test_wake_report(void)
+{
+    begin_sleep_test("wake report: slept, woken by the first power-on press", 0, 0);
+    idle_past_boot_grace();
+    check("asleep", chip_asleep);
+    int ack = power_on_and_time_ack();
+    check("boot ack reports 1 wake", ack_says(ack, 1));
+
+    for (int i = 0; i < 5; i++) press();          // power off
+    run_for(3000);
+    check("back in standby", chip_asleep);
+    press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200);   // two stray taps while off
+    press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200);
+    check("asleep again after the taps", chip_asleep);
+    ack = power_on_and_time_ack();
+    check("next boot reports 3 (count restarted)", ack_says(ack, 3));
+
+    begin_sleep_test("wake report: never slept (held at power-on)", 0, 1);
+    idle_past_boot_grace();
+    check("awake", !chip_asleep);
+    ack = power_on_and_time_ack();
+    check("boot ack reports 0 wakes", ack_says(ack, 0));
+
+    begin_sleep_test("wake report: capped at the maximum", 0, 0);
+    idle_past_boot_grace();
+    for (int i = 0; i < SUP_WAKE_REPORT_MAX + 20; i++) { press(); run_for(SUP_GESTURE_MAX_GAP_MS + 200); }
+    ack = power_on_and_time_ack();
+    check("reports the cap, handshake still completes", ack_says(ack, SUP_WAKE_REPORT_MAX));
+
+    begin_test("wake report: RP reboot ack stays short", 1);
+    run_for(1000);
+    rp_model_enabled = 0; manual_ready_line = 0; run_for(200);
+    manual_ready_line = 1; run_for(50); manual_ready_line = 0;
+    int reboot_ack = 0;
+    for (int t = 0; t < 1000; t += SUP_TICK_MS) { run_for(SUP_TICK_MS); if (sup.out.mirror_line) reboot_ack += SUP_TICK_MS; }
+    check("lone edge while ON: plain 100 ms ack", reboot_ack >= SUP_ACK_PULSE_MS - SUP_TICK_MS && reboot_ack <= SUP_ACK_PULSE_MS + SUP_TICK_MS);
+}
+
 // ------------------------------------------- "never stuck off" tests
 
 // The hardware race: a press landing as the chip enters standby can be
@@ -643,7 +729,7 @@ static void test_soak_power_cycles(void)
             if (sup.state != SUP_ON || !rp.got_ack) { not_on++; bad = 1; }
             if (way == 2) {
                 rp_init(&rp);                       // USB reflash while on
-                run_for(RP_BOOT_MS + 500);
+                run_for(RP_BOOT_MS + SUP_SHUTDOWN_DOUBLE_EDGE_MS + 500);
                 if (sup.state != SUP_ON) { not_on++; bad = 1; }
             }
             if (way == 1) {
@@ -691,7 +777,7 @@ static void test_pc4_slow_to_fall(void)
     check("up and running", sup.state == SUP_ON);
 
     for (int i = 0; i < 5; i++) press();
-    run_for(SUP_VBAT_OFF_BEFORE_3V3_MS + 200);
+    run_for(RP_SHUTDOWN_MS + 2*RP_PULSE_HALF_MS + SUP_VBAT_OFF_BEFORE_3V3_MS + 100);
     check("off", sup.state == SUP_OFF && sup.out.rail_3v3_enable == 0);
     run_for(1000);
     check("asleep once PC4 settled low", chip_asleep);
@@ -718,6 +804,7 @@ int main(int argc, char **argv)
     test_mirror_level();
     test_shutdown();
     test_failsafe();
+    test_shutdown_any_powered_state();
     test_mirror_without_oled();
     test_gesture_timeout();
     test_sleep_gate();
@@ -728,6 +815,7 @@ int main(int argc, char **argv)
     test_shutdown_then_sleep();
     test_no_sleep_when_bridged();
     test_no_sleep_when_held_at_power_on();
+    test_wake_report();
     test_lost_wake_press();
     test_pc1_high_at_power_cut();
     test_pc4_slow_to_fall();
